@@ -1,12 +1,17 @@
-//! Z-order (Morton) bit interleaving for the linear quadtree arena.
+//! Z-order (Morton) bit interleaving.
 //!
-//! The arena encodes each embedding point as a single Morton code: the per-axis quantized
-//! coordinates are bit-interleaved so that sorting the codes lays the points out in Z-order, where
-//! points sharing a code prefix share a tree cell. `D in {2, 3, 4, 5, 6, 7}` are supported, with 32
-//! bits per axis at `D = 2` (lossless for `f32`), 21 bits at `D = 3`, 16 bits at `D = 4`, 25
-//! bits at `D = 5`, 21 bits at `D = 6`, and 18 bits at `D = 7`. The [`Morton`] trait is implemented for those six
-//! dimensions, so the bound `Dim<D>: Morton<D>` is what restricts the Barnes-Hut tree path at
-//! compile time.
+//! A point is encoded as a single Morton code by interleaving the bits of its quantized per-axis
+//! coordinates. Sorting the codes lays the points out in Z-order, where points sharing a code
+//! prefix share a tree cell.
+//!
+//! | `D` | Bits per axis | Word   |
+//! |-----|---------------|--------|
+//! | 2   | 32            | `u64`  |
+//! | 3   | 21            | `u64`  |
+//! | 4   | 16            | `u64`  |
+//! | 5   | 25            | `u128` |
+//! | 6   | 21            | `u128` |
+//! | 7   | 18            | `u128` |
 
 mod d2;
 mod d3;
@@ -17,8 +22,7 @@ mod d7;
 
 use num_traits::float::FloatCore;
 
-/// Integer type of a Morton code. Covers the operations the arena performs on codes: XOR, shifts,
-/// masks, comparison, and finding the most-significant differing bit.
+/// Integer type of a Morton code.
 pub trait MortonWord:
     Send
     + Sync
@@ -32,24 +36,17 @@ pub trait MortonWord:
     /// Total number of bits in the type.
     const BITS: u32;
 
-    /// Index of the most-significant set bit (0-based from the LSB).
-    ///
-    /// Returns `Self::BITS - 1` when the value is zero (no bits set).
+    /// Returns the index of the most significant set bit, counting from the least significant
+    /// one, or `Self::BITS - 1` for zero.
     fn msb_position(self) -> u32;
 
-    /// Returns a value with the low `d` bits set (a D-bit group mask).
-    ///
-    /// Undefined when `d >= Self::BITS` (shift amounts are masked to `BITS - 1`).
-    /// Callers should keep `d < Self::BITS`; the arena only uses `d <= 7`.
+    /// Returns a value with the low `d` bits set. `d` must be less than `Self::BITS`.
     fn d_bit_mask(d: u32) -> Self;
 }
 
 impl MortonWord for u64 {
     const BITS: u32 = 64;
-    #[inline]
-    fn d_bit_mask(d: u32) -> Self {
-        (1u64 << d) - 1
-    }
+
     #[inline]
     fn msb_position(self) -> u32 {
         if self == 0 {
@@ -57,6 +54,11 @@ impl MortonWord for u64 {
         }
 
         Self::BITS - 1 - self.leading_zeros()
+    }
+
+    #[inline]
+    fn d_bit_mask(d: u32) -> Self {
+        (1u64 << d) - 1
     }
 }
 
@@ -64,9 +66,6 @@ impl MortonWord for u128 {
     const BITS: u32 = 128;
 
     #[inline]
-    fn d_bit_mask(d: u32) -> Self {
-        (1u128 << d) - 1
-    }
     fn msb_position(self) -> u32 {
         if self == 0 {
             return Self::BITS - 1;
@@ -74,23 +73,28 @@ impl MortonWord for u128 {
 
         Self::BITS - 1 - self.leading_zeros()
     }
+
+    #[inline]
+    fn d_bit_mask(d: u32) -> Self {
+        (1u128 << d) - 1
+    }
 }
 
-/// Per-dimension Z-order codec, implemented for [`Dim<2>`], [`Dim<3>`], [`Dim<4>`], [`Dim<5>`], [`Dim<6>`], and [`Dim<7>`].
+/// Z-order codec of a dimensionality, implemented for [`Dim<D>`] with `D` from 2 to 7.
 pub trait Morton<const D: usize> {
-    /// Number of children a fully occupied internal cell can have, `2^D`.
+    /// Maximum number of children of a cell, `2^D`.
     const CHILDREN: usize;
 
-    /// Bits of precision per axis in the Morton code.
+    /// Bits per axis of the Morton code.
     const BITS: u32;
 
-    /// Fixed-size traversal stack for the Barnes-Hut repulsive force pass.
+    /// Fixed-size stack of the tree traversal.
     type Stack: AsMut<[u32]>;
 
-    /// The integer type of the interleaved Morton code.
+    /// Integer type of the Morton code.
     type Word: MortonWord;
 
-    /// Allocate an empty stack on the caller's stack frame.
+    /// Returns a zeroed traversal stack.
     fn empty_stack() -> Self::Stack;
 
     /// Interleaves the `D` quantized per-axis coordinates into one Z-order code.
@@ -102,15 +106,13 @@ pub trait Morton<const D: usize> {
     fn decode(code: Self::Word) -> [u32; D];
 }
 
-/// Carrier type the per-`D` [`Morton`] implementations attach to, since a trait needs a type to
-/// dispatch on while `D` stays a const generic on the arena.
+/// Type-level dimensionality.
 pub struct Dim<const D: usize>;
 
-/// Quantizes one embedding point to `B`-bit per-axis integer coordinates over the bounding box.
+/// Quantizes a point to per-axis integer coordinates over the bounding box.
 ///
-/// `min` is the per-axis lower corner and `inv_scale[axis] = 2^B / extent[axis]` (or `0` for a
-/// degenerate zero-width axis, which collapses to bucket `0`). The result is clamped to
-/// `[0, 2^B - 1]`, so the maximum coordinate maps to the last bucket rather than overflowing.
+/// `min` is the lower corner of the box and `inv_scale[axis]` the number of buckets per unit of
+/// length along `axis`, zero for a zero-width axis. Coordinates are clamped to `[0, max_bucket]`.
 pub(crate) fn quantize<T: FloatCore, const D: usize>(
     point: &[T; D],
     min: &[T; D],

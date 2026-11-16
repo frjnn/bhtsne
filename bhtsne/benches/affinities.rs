@@ -1,6 +1,5 @@
-//! Affinity construction: `barnes_hut` (vantage point tree) vs
-//! `barnes_hut_with_neighbors` (precomputed). `epochs(0)` isolates P construction
-//! from the shared gradient descent. Neighbors are built once, outside timing.
+//! Benchmarks the construction of the affinities from a vantage point tree and from
+//! precomputed neighbors.
 mod common;
 
 use std::hint::black_box;
@@ -27,7 +26,6 @@ fn bench_affinities(c: &mut Criterion) {
 
         group.throughput(Throughput::Elements(n as u64));
 
-        // Vantage point tree path: builds the tree and queries it per sample.
         group.bench_with_input(BenchmarkId::new("vptree", n), &n, |b, _| {
             b.iter(|| {
                 let mut tsne: tSNE<f32, &[f32]> = tSNE::new(&samples);
@@ -38,7 +36,6 @@ fn bench_affinities(c: &mut Criterion) {
             });
         });
 
-        // Index-accelerated path: fills the rows from precomputed neighbors.
         group.bench_with_input(BenchmarkId::new("precomputed_neighbors", n), &n, |b, _| {
             b.iter(|| {
                 let mut tsne: tSNE<f32, &[f32]> = tSNE::new(&samples);

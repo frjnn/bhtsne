@@ -1,21 +1,11 @@
-//! 7D Morton codec: 18 bits per axis.
-//!
-//! Uses a lookup table for the bit spreader. The 18 bits split into three 5-bit chunks (15 bits)
-//! plus three remaining bits. Each chunk spreads via a 32-entry lookup table and the results
-//! concatenate at 35-bit offsets. The final interleaved code uses 126 bits (18 * 7), fitting in
-//! `u128`.
+//! 7D Morton codec, 18 bits per axis.
 
 use super::{Dim, Morton};
 
-/// Spreads the low 18 bits of `x` so each lands seven positions apart (six gaps), the 7D Morton
-/// building block.
-///
-/// The low 15 bits are split into three 5-bit chunks. Each chunk spreads via a lookup table
-/// and the three results concatenate at 35-bit offsets. The remaining three bits are placed
-/// directly at positions 105, 112, and 119.
+/// Spreads the low 18 bits of `x` seven positions apart.
 #[inline]
 const fn part_1by6(x: u128) -> u128 {
-    // Spread table for a single 5-bit chunk: bit i at position 7*i.
+    // `SPREAD[c]` holds bit `i` of the 5-bit chunk `c` at position `7 * i`.
     const SPREAD: [u128; 32] = [
         0x0000_0000_0000_0000,
         0x0000_0000_0000_0001,
@@ -65,7 +55,7 @@ const fn part_1by6(x: u128) -> u128 {
         | (((r >> 2) & 1) << 119)
 }
 
-/// Inverse of [`part_1by6`]: gathers every seventh bit back into the low 18 bits.
+/// Gathers every seventh bit of `code` into the low 18 bits.
 #[inline]
 const fn compact_1by6(code: u128) -> u128 {
     (code & 1)

@@ -29,7 +29,7 @@ barnes-hut-tree = "0.1"
 ```rust
 use barnes_hut_tree::{BarnesHutTree, Dim, Morton};
 
-// Build a 3D arena over four points.
+// Build a tree over four 3D points.
 let embedding: Vec<f32> = vec![
     0.0, 0.0, 0.0,
     1.0, 0.0, 0.0,

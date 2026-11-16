@@ -1,17 +1,21 @@
-//! Run Barnes-Hut t-SNE on MNIST pre-reduced to 20 dimensions by PCA.
-//!
-//! The PCA-compressed dataset is shipped in `data/mnist_pca20.npz`
-//! (numpy compressed archive with `data` and `labels` arrays).
-//!
-//! Produces a CSV embedding and a PNG scatter plot colored by digit.
+//! Runs Barnes-Hut t-SNE on MNIST reduced to 20 dimensions by PCA, read from
+//! `data/mnist_pca20.npz`, and writes the embedding as a CSV file and as a PNG
+//! scatter plot colored by digit.
 
-use std::{error::Error, time::Instant};
+use std::{
+    error::Error,
+    fs::File,
+    io::{Read, Seek},
+    time::Instant,
+};
 
 use chrono::Utc;
 
-use npyz::npz::NpzArchive;
+use npyz::{Deserialize, NpyFile};
 
 use plotters::prelude::*;
+
+use zip::ZipArchive;
 
 use bhtsne::tSNE;
 
@@ -20,7 +24,6 @@ const PERPLEXITY: f64 = 30.0;
 const THETA: f64 = 0.5;
 const EPOCHS: usize = 1000;
 
-/// Distinct colors for the ten MNIST digits.
 const DIGIT_COLORS: [RGBAColor; 10] = [
     RGBAColor(214, 39, 40, 0.7),
     RGBAColor(37, 150, 190, 0.7),
@@ -34,14 +37,22 @@ const DIGIT_COLORS: [RGBAColor; 10] = [
     RGBAColor(149, 165, 166, 0.7),
 ];
 
+/// Reads the array stored as `name` in an `.npz` archive.
+fn read_array<T, R>(npz: &mut ZipArchive<R>, name: &str) -> Result<Vec<T>, Box<dyn Error>>
+where
+    T: Deserialize,
+    R: Read + Seek,
+{
+    let entry = npz.by_name(&format!("{name}.npy"))?;
+
+    Ok(NpyFile::new(entry)?.into_vec()?)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let t0 = Instant::now();
-    let mut npz = NpzArchive::open("data/mnist_pca20.npz")?;
-    let data: Vec<f32> = npz.by_name("data")?.expect("missing 'data'").into_vec()?;
-    let labels: Vec<u8> = npz
-        .by_name("labels")?
-        .expect("missing 'labels'")
-        .into_vec()?;
+    let mut npz = ZipArchive::new(File::open("data/mnist_pca20.npz")?)?;
+    let data: Vec<f32> = read_array(&mut npz, "data")?;
+    let labels: Vec<u8> = read_array(&mut npz, "labels")?;
     let n_samples = data.len() / PCA_DIMS;
     let (data_rows, _) = data.as_chunks::<PCA_DIMS>();
     let rows: Vec<&[f32]> = data_rows.iter().map(|row| row.as_slice()).collect();

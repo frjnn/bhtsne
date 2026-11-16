@@ -20,7 +20,7 @@
 //!                               // original space.
 //! const THETA: f32 = 0.5;       // Parameter used by the Barnes-Hut algorithm.
 //!                               // Small values improve accuracy but increase complexity.
-//!    
+//!
 //! const PERPLEXITY: f32 = 10.0; // Perplexity of the conditional distribution.
 //! const EPOCHS: usize = 2000;   // Number of fitting iterations.
 //!
@@ -67,18 +67,12 @@ use repulsion::{BarnesHutRepulsion, InterpolatedRepulsion, Repulsion};
 #[cfg(feature = "csv")]
 pub use csv::load_csv;
 
-/// Public re-exports.
 pub use {
     barnes_hut_tree::{Dim, Morton},
     rustfft::FftNum,
     tsne::interpolation::FftDim,
     tsne::spectral::{SpectralBlock, SpectralParams},
 };
-
-/// Monomorphized spectral solver captured by [`tSNE::spectral_init_with`], where the
-/// [`SpectralBlock`] bound is available, and invoked by the seeding step of the fit,
-/// where it is not.
-type SpectralSeeder<T> = fn(&[usize], &[u32], &[T], SpectralParams) -> Vec<T>;
 
 use rayon::{
     iter::{
@@ -88,37 +82,33 @@ use rayon::{
     slice::{ParallelSlice, ParallelSliceMut},
 };
 
-/// Minimum sample count before the Barnes-Hut per-epoch light passes (the fused gradient update and
-/// the zero-mean recentering) fan out across the thread pool.
+/// Spectral solver selected by [`tSNE::spectral_init_with`].
+type SpectralSeeder<T> = fn(&[usize], &[u32], &[T], SpectralParams) -> Vec<T>;
+
+/// Minimum number of samples per rayon job of the gradient descent step.
 const PARALLEL_CODE_THRESHOLD: usize = 4096;
 
-/// Boxed closure invoked at the end of each fitting epoch with the epoch index and a
-/// snapshot of the current embedding. See [`tSNE::epoch_callback`].
-///
-/// The callback is only ever invoked sequentially from the fitting thread, so it
-/// needs neither `Send` nor `Sync`. A [`tSNE`] holding a non-`Send`/non-`Sync`
-/// callback is itself non-`Send`/non-`Sync` while that callback is set.
+/// Closure invoked at the end of each fitting epoch with the epoch index and a snapshot of the
+/// current embedding. See [`tSNE::epoch_callback`].
 pub type EpochCallback<'data, T> = Box<dyn FnMut(usize, &[T]) + 'data>;
 
-/// Records which fitting routine last ran, so [`tSNE::kl_divergence`] can pick
-/// the matching cost evaluation.
+/// Fitting routine that produced the current embedding.
 enum Fit<T> {
     Exact,
     BarnesHut { theta: T },
     Interpolated,
 }
 
-/// A sample's nearest neighbor for [`tSNE::barnes_hut_with_neighbors`]: its index
-/// and the distance (not a similarity) to it.
+/// A nearest neighbor of a sample: its index and its distance from the sample. See
+/// [`tSNE::barnes_hut_with_neighbors`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Neighbor<T> {
     pub index: usize,
     pub distance: T,
 }
 
-/// A precomputed sparse, symmetric affinity graph in the CSR-like layout
-/// `barnes_hut` uses internally. Obtain via [`tSNE::affinities`] and inject
-/// with [`tSNE::with_affinities`].
+/// Sparse, symmetric affinity graph in CSR layout. Extracted with [`tSNE::affinities`] and
+/// injected with [`tSNE::with_affinities`].
 #[derive(Clone)]
 pub struct SparseAffinities<T> {
     rows: Vec<usize>,
@@ -128,7 +118,7 @@ pub struct SparseAffinities<T> {
 }
 
 impl<T> SparseAffinities<T> {
-    /// Returns the row indices of the sparse affinity matrix.
+    /// Returns the row offsets of the sparse affinity matrix.
     pub fn rows(&self) -> &[usize] {
         &self.rows
     }
@@ -143,7 +133,7 @@ impl<T> SparseAffinities<T> {
         &self.values
     }
 
-    /// Returns the perplexity used when building the affinities.
+    /// Returns the perplexity the affinities were built with.
     pub fn perplexity(&self) -> &T {
         &self.perplexity
     }
@@ -201,20 +191,19 @@ where
     ///
     /// `data` - dataset to execute the t-SNE algorithm on.
     ///
-    /// According to the original implementation, the following configuration is provided by
-    /// default:
+    /// The following configuration is provided by default:
     ///
-    /// * `learning_rate = auto` (`max(n_samples / early_exaggeration / 4, 50)`)
+    /// * `learning_rate = max(n_samples / early_exaggeration / 4, 50)`
     /// * `epochs = 1000`
     /// * `momentum = 0.5`
     /// * `final_momentum = 0.8`
+    /// * `momentum_switch_epoch = 250`
     /// * `stop_lying_epoch = 250`
     /// * `early_exaggeration = 12.0`
-    /// * embedding space dimensionality `D = 2` (the trailing const generic of [`tSNE`])
     /// * `perplexity = 20.0`
-    /// * `random_init = false`
     ///
-    /// Such parameters can be set to different values with the provided methods.
+    /// Such parameters can be set to different values with the provided methods. The embedding
+    /// space dimensionality is the trailing const generic `D` of [`tSNE`], `2` by default.
     ///
     /// # Examples
     ///
@@ -273,11 +262,8 @@ where
         }
     }
 
-    /// Sets an explicit learning rate, overriding the size-scaled default.
-    ///
-    /// When left unset the learning rate defaults to
-    /// `max(n_samples / early_exaggeration / 4, 50)`, following scikit-learn and
-    /// openTSNE, which adapts the step size to the dataset.
+    /// Sets a new learning rate. When unset, the learning rate is
+    /// `max(n_samples / early_exaggeration / 4, 50)`.
     ///
     /// # Arguments
     ///
@@ -333,12 +319,10 @@ where
         self
     }
 
-    /// Sets a new stop lying epoch, i.e. the epoch after which the P distribution values become
-    /// true, as defined in the original implementation. For epochs < `stop_lying_epoch` the values
-    /// of the P distribution are multiplied by the `early_exaggeration` factor (`12.0` by default).
+    /// Sets a new stop lying epoch, i.e. the epoch after which the P distribution values are no
+    /// longer multiplied by the `early_exaggeration` factor.
     ///
-    /// A value of `0` disables the early exaggeration entirely, useful when warm starting from an
-    /// already converged embedding.
+    /// A value of `0` disables the early exaggeration.
     ///
     /// # Arguments
     ///
@@ -349,10 +333,10 @@ where
         self
     }
 
-    /// Sets the early exaggeration factor, the multiplier applied to the `P`
-    /// distribution for epochs before `stop_lying_epoch`. Larger values push
-    /// clusters further apart early on. The original recipe uses `12.0`. A value
-    /// of `1.0` disables exaggeration (equivalent to `stop_lying_epoch(0)`).
+    /// Sets a new early exaggeration factor, i.e. the factor the P distribution values are
+    /// multiplied by for the epochs before `stop_lying_epoch`.
+    ///
+    /// A value of `1.0` disables the early exaggeration.
     ///
     /// # Arguments
     ///
@@ -378,28 +362,16 @@ where
         self
     }
 
-    /// Sets a callback invoked at the end of each fitting epoch by both [`exact`]
-    /// and [`barnes_hut`].
+    /// Sets a callback invoked at the end of each fitting epoch.
     ///
     /// # Arguments
     ///
-    /// `callback` - closure called with the zero-based epoch index and a snapshot of
-    /// the current embedding, laid out as in the result of [`embedding`]. It can be
-    /// used to monitor convergence or to animate intermediate embeddings.
+    /// `callback` - closure called with the zero-based epoch index and a snapshot of the current
+    /// embedding, laid out as in the result of [`embedding`].
     ///
-    /// The callback is invoked sequentially from the calling thread once per epoch.
-    /// To observe progress more sparsely simply return early from the closure for
-    /// the epochs to skip.
+    /// The callback is invoked sequentially from the calling thread and needs to be neither
+    /// `Send` nor `Sync`.
     ///
-    /// The callback is never sent to or shared with another thread, so it needs
-    /// neither `Send` nor `Sync`. This allows single threaded targets, such as
-    /// wasm, to attach a callback over non-`Send` resources (for example one that
-    /// posts progress to a worker scope) directly, with no wrapper. Setting such a
-    /// callback makes the [`tSNE`] itself non-`Send`/non-`Sync` while it is set,
-    /// which is harmless because the fit runs on the owning thread.
-    ///
-    /// [`exact`]: tSNE::exact
-    /// [`barnes_hut`]: tSNE::barnes_hut
     /// [`embedding`]: tSNE::embedding
     ///
     /// # Examples
@@ -429,9 +401,8 @@ where
         self
     }
 
-    /// Seeds the embedding with the given coordinates instead of initializing it
-    /// randomly, for warm starts. The seed is consumed by the next fit, which
-    /// panics if its length is not `n_samples * D`.
+    /// Sets the coordinates the next fit starts from, in place of the random initialization.
+    /// The next fit panics if their number is not `n_samples * D`.
     ///
     /// # Arguments
     ///
@@ -442,21 +413,14 @@ where
         self
     }
 
-    /// Use spectral embedding initialization instead of random, with the default
-    /// [`SpectralParams`].
+    /// Initializes the embedding of the approximate fits with the spectral embedding of the
+    /// affinity graph, computed with the default [`SpectralParams`]. Ignored when an
+    /// [`initial_embedding`] is set.
     ///
-    /// Computes a low-dimensional embedding from the affinity graph's normalized
-    /// Laplacian via Chebyshev-filtered subspace iteration with Rayleigh-Ritz
-    /// projections. This typically produces better-separated clusters than random
-    /// initialization, especially for well-structured data.
-    ///
-    /// Use [`spectral_init_with`] to tune the solver parameters.
-    ///
-    /// If an explicit [`initial_embedding`] is also set, it takes precedence and
-    /// this flag is ignored.
+    /// See [`spectral_embedding`] for more details.
     ///
     /// [`initial_embedding`]: tSNE::initial_embedding
-    /// [`spectral_init_with`]: tSNE::spectral_init_with
+    /// [`spectral_embedding`]: tSNE::spectral_embedding
     pub fn spectral_init(&mut self) -> &mut Self
     where
         T: Default,
@@ -465,8 +429,9 @@ where
         self.spectral_init_with(SpectralParams::default())
     }
 
-    /// Use spectral embedding initialization instead of random, with custom
-    /// [`SpectralParams`].
+    /// Same as [`spectral_init`], with custom [`SpectralParams`].
+    ///
+    /// # Examples
     ///
     /// ```
     /// use bhtsne::{SpectralParams, tSNE};
@@ -477,12 +442,7 @@ where
     /// tsne.spectral_init_with(SpectralParams::new().rounds(3).degree(12));
     /// ```
     ///
-    /// If an explicit [`initial_embedding`] is also set, it takes precedence and
-    /// this setting is ignored. The solver is monomorphized here, where the
-    /// [`SpectralBlock`] bound is available, so the seeding inside the fit needs no
-    /// bound of its own.
-    ///
-    /// [`initial_embedding`]: tSNE::initial_embedding
+    /// [`spectral_init`]: tSNE::spectral_init
     pub fn spectral_init_with(&mut self, params: SpectralParams) -> &mut Self
     where
         T: Default,
@@ -498,12 +458,10 @@ where
         self.y.clone()
     }
 
-    /// Returns the Kullback-Leibler divergence of the current embedding, the cost
-    /// t-SNE minimizes, or `None` before a fit. Exact after [`exact`], a tree
-    /// approximation after [`barnes_hut`]. Recomputed on each call.
+    /// Returns the Kullback-Leibler divergence of the current embedding, or `None` before a
+    /// fit. The divergence is exact after [`exact`] and approximated after the other fits.
     ///
     /// [`exact`]: tSNE::exact
-    /// [`barnes_hut`]: tSNE::barnes_hut
     pub fn kl_divergence(&self) -> Option<T>
     where
         T: FftNum + FloatCore,
@@ -547,17 +505,13 @@ where
     /// distance, and many other, can be used.
     pub fn exact<F: Fn(&U, &U) -> T + Send + Sync>(&mut self, distance_f: F) -> &mut Self {
         let data = self.data;
-        let n_samples = self.data.len(); // Number of samples in data.
+        let n_samples = self.data.len();
 
-        // Checks that the supplied perplexity is suitable for the number of samples at hand.
         tsne::check_perplexity(&self.perplexity, &n_samples);
 
-        // Number of entries in gradient and gains matrices.
         let grad_entries = n_samples * D;
-        // Number of entries in pairwise measures matrices.
         let pairwise_entries = n_samples * n_samples;
 
-        // Prepares the buffers.
         tsne::prepare_buffers(
             &mut self.y,
             &mut self.dy,
@@ -565,23 +519,11 @@ where
             &mut self.gains,
             grad_entries,
         );
-        // Prepare distributions matrices.
-        self.p_values.resize(pairwise_entries, T::zero()); // P.
-        self.q_values.resize(pairwise_entries, T::zero()); // Q.
+        self.p_values.resize(pairwise_entries, T::zero());
+        self.q_values.resize(pairwise_entries, T::zero());
 
-        // Alignment prevents false sharing.
         let mut distances: Vec<T> = vec![T::zero(); pairwise_entries];
-        // Zeroes the diagonal entries. The distances vector is recycled but the elements
-        // corresponding to the diagonal entries of the distance matrix are always kept to 0. and
-        // never written on. This hold as an invariant through all the algorithm.
-        distances
-            .iter_mut()
-            .step_by(n_samples + 1)
-            .for_each(|d| *d = T::zero());
 
-        // Compute pairwise distances in parallel with the user supplied function.
-        // Only upper triangular entries, excluding the diagonal are computed: flat indexes are
-        // unraveled to pick such entries.
         tsne::compute_pairwise_distance_matrix(
             &mut distances,
             distance_f,
@@ -589,9 +531,6 @@ where
             n_samples,
         );
 
-        // Compute gaussian perplexity in parallel. First, the conditional distribution is computed
-        // for each element. Each row of the P matrix is independent from the others, thus, this
-        // computation is accordingly parallelized.
         {
             let perplexity = &self.perplexity;
             self.p_values
@@ -602,8 +541,7 @@ where
                 });
         }
 
-        // Symmetrize pairwise input similarities. Conditional probabilities must be summed to
-        // obtain the joint P distribution.
+        // Sums the conditional probabilities into the joint P distribution.
         for i in 0..n_samples {
             for j in (i + 1)..n_samples {
                 let symmetric = self.p_values[j * n_samples + i];
@@ -612,19 +550,13 @@ where
             }
         }
 
-        // Normalize P, disable the early exaggeration if requested, and seed the embedding.
         self.finalize_p_and_seed(grad_entries);
 
-        // Resolve the learning rate once: explicit if set, otherwise size-scaled.
         let learning_rate = self.resolve_learning_rate(n_samples);
 
-        // The callback is detached from self for the fit so the epoch loop is free
-        // to borrow the other fields mutably; it is put back once the loop ends.
         let (mut epoch_callback, mut snapshot) = self.take_callback_and_snapshot(grad_entries);
 
-        // Main fitting loop.
         for epoch in 0..self.epochs {
-            // Compute pairwise squared euclidean distances between embeddings in parallel.
             let (y_chunks, _) = self.y.as_chunks::<D>();
             tsne::compute_pairwise_distance_matrix(
                 &mut distances,
@@ -638,20 +570,14 @@ where
                 n_samples,
             );
 
-            // Computes Q.
             self.q_values
                 .par_iter_mut()
                 .zip(distances.par_iter())
                 .for_each(|(q, d)| *q = (T::one() + *d).recip());
 
-            // Computes the exact gradient in parallel.
             let q_values_sum: T = self.q_values.par_iter().copied().sum::<T>();
-            // Precompute the reciprocal so the n^2 inner gradient terms multiply by it instead of
-            // each dividing by the same sum, mirroring the Barnes-Hut path's `inverse_q_sum`.
             let inverse_q_sum = q_values_sum.recip();
 
-            // Immutable borrow to self must happen outside of the inner sequential
-            // loop. The outer parallel loop already has a mutable borrow.
             let (dy_chunks, _) = self.dy.as_chunks_mut::<D>();
             dy_chunks
                 .par_iter_mut()
@@ -677,7 +603,6 @@ where
                     },
                 );
 
-            // Updates the embedding in parallel with gradient descent.
             tsne::update_solution(
                 &mut self.y,
                 &self.dy,
@@ -687,26 +612,20 @@ where
                 &self.momentum,
             );
 
-            // Zeroes the gradient.
             self.dy.fill(T::zero());
 
-            // Make solution zero mean.
             tsne::zero_mean::<T, D>(&mut self.y, n_samples);
 
             self.epoch_tail(epoch, &mut epoch_callback, &mut snapshot);
         }
-        // Puts the callback back in place.
         self.epoch_callback = epoch_callback;
-        // Clears buffers used for fitting.
         tsne::clear_buffers(&mut self.dy, &mut self.uy, &mut self.gains);
         self.fit = Some(Fit::Exact);
 
         self
     }
 
-    /// Resolves the learning rate: the explicit value if set, otherwise the
-    /// size-scaled `max(n_samples / early_exaggeration / 4, 50)` default, as used
-    /// by scikit-learn and openTSNE.
+    /// Returns the learning rate, `max(n_samples / early_exaggeration / 4, 50)` when unset.
     #[inline]
     fn resolve_learning_rate(&self, n_samples: usize) -> T {
         self.learning_rate.unwrap_or_else(|| {
@@ -717,17 +636,13 @@ where
         })
     }
 
-    /// Normalizes P, undoes the early exaggeration if disabled, and seeds the
-    /// embedding. Shared by `exact` and `approximate_fit`.
+    /// Normalizes P, undoes the early exaggeration if disabled, and seeds the embedding.
     fn finalize_p_and_seed(&mut self, grad_entries: usize) {
-        // Normalize P values.
         tsne::normalize_p_values(&mut self.p_values, self.early_exaggeration);
-        // With no early exaggeration phase, undo the lying immediately.
         if self.stop_lying_epoch == 0 {
             tsne::stop_lying(&mut self.p_values, self.early_exaggeration);
         }
 
-        // Seed: explicit embedding > spectral init > random.
         match self.initial_embedding.take() {
             Some(init) => {
                 assert_eq!(
@@ -769,7 +684,6 @@ where
         F: Fn(&U, &U) -> T + Send + Sync,
         Dim<D>: Morton<D>,
     {
-        // Validate before doing any work.
         self.validate_fit_params(theta);
 
         let n_samples = self.data.len();
@@ -781,15 +695,11 @@ where
             );
         }
 
-        // No cached affinities or mismatched dataset, rebuild.
         let data = self.data;
         // Number of points to consider when approximating the conditional distribution P.
         let n_neighbors: usize = (T::from(3.0).unwrap() * self.perplexity).as_();
-        // Build ball tree on the data set.
         let tree = tsne::vptree::VPTree::new(data, &metric_f);
 
-        // The `move` closure owns the tree so `build_affinities` can drop it before
-        // the training loop. The `+ 1` is the sample itself, excluded by the search.
         self.approximate_fit(
             n_neighbors,
             move |scratch, index, p_columns_row, distances_row| {
@@ -807,17 +717,22 @@ where
         )
     }
 
-    /// Like [`barnes_hut`], but uses caller-supplied nearest neighbors instead of a
-    /// vantage point tree, doing no metric evaluations. `neighbors[i]` are sample
-    /// `i`'s neighbors by ascending distance, excluding `i`, every row of equal
-    /// length `k` (used as `n_neighbors`, pick `k` near `3 * perplexity`). Indices
-    /// within a row must be distinct and distances finite and non-negative; these
-    /// are not checked.
+    /// Same as [`barnes_hut`], with caller-supplied nearest neighbors in place of the vantage
+    /// point tree search.
+    ///
+    /// # Arguments
+    ///
+    /// * `theta` - determines the accuracy of the approximation, as in [`barnes_hut`].
+    ///
+    /// * `neighbors` - for each sample, its nearest neighbors by ascending distance, the sample
+    ///   itself excluded. Every row must have the same length, ideally close to
+    ///   `3 * perplexity`. The indices of a row must be distinct and its distances finite and
+    ///   non-negative: neither is checked.
     ///
     /// # Panics
     ///
-    /// If `theta <= 0.0`, the rows are not one per sample, differ in length, are
-    /// empty, or hold an out-of-range index.
+    /// If `theta <= 0.0`, or if the rows are not one per sample, differ in length, are empty,
+    /// or hold an out-of-range index.
     ///
     /// [`barnes_hut`]: tSNE::barnes_hut
     pub fn barnes_hut_with_neighbors(
@@ -829,7 +744,6 @@ where
         T: FloatCore,
         Dim<D>: Morton<D>,
     {
-        // Reject a bad theta up front, on the cached path too, matching `barnes_hut`.
         self.validate_fit_params(theta);
         self.approximate_fit_with_neighbors(
             neighbors,
@@ -838,9 +752,7 @@ where
         )
     }
 
-    /// Validates the shape of a caller-supplied neighbor table and returns the
-    /// common per-sample neighbor count. Shared by the Barnes-Hut and FIt-SNE
-    /// `*_with_neighbors` entry points.
+    /// Checks the shape of a neighbor table and returns its number of neighbors per sample.
     ///
     /// # Panics
     ///
@@ -855,17 +767,16 @@ where
             n_samples
         );
 
-        // Rows share one dense n_samples * k block, so all must be the same length.
         let n_neighbors = neighbors.first().map_or(0, Vec::len);
         assert!(
             n_neighbors > 0 && neighbors.iter().all(|row| row.len() == n_neighbors),
             "error: every neighbors row must have the same length, greater than zero."
         );
+
         n_neighbors
     }
 
-    /// Asserts every neighbor index is a valid sample index. Only needed on a cache
-    /// miss, where the indices are actually dereferenced.
+    /// Checks that every neighbor index is a valid sample index.
     ///
     /// # Panics
     ///
@@ -881,43 +792,34 @@ where
         );
     }
 
-    /// Performs a parallel FIt-SNE fit: the FFT-accelerated, interpolation-based
-    /// flavor of the algorithm (Linderman et al., 2019). Like [`barnes_hut`] it
-    /// builds the sparse affinity graph from a vantage point tree over `metric_f`,
-    /// but it approximates the repulsive forces with an `O(n)` interpolation on an
-    /// equal-spaced grid rather than a space-partitioning tree, which is typically
-    /// faster at large sample counts and carries no `theta` accuracy knob.
+    /// Performs a parallel FIt-SNE approximation of the t-SNE algorithm (Linderman et al.,
+    /// 2019), in which the repulsive forces are interpolated on an equispaced grid with a fast
+    /// Fourier transform.
     ///
-    /// Restricted to embedding dimensionalities `D in {1, 2}`, the range over which
-    /// the interpolation grid stays tractable (the `Dim<D>: FftDim` bound), with
-    /// `D = 2` the usual choice for visualization.
+    /// Available for an embedding space dimensionality `D` of 1 or 2.
     ///
     /// # Arguments
     ///
-    /// `metric_f` - metric function. As with [`barnes_hut`] it **must be a metric
-    /// distance**, i.e. it must satisfy the triangle inequality, since it feeds the
-    /// vantage point tree.
+    /// `metric_f` - metric function.
     ///
-    /// [`barnes_hut`]: tSNE::barnes_hut
+    /// **Do note that** `metric_f` **must be a metric distance**, i.e. it must
+    /// satisfy the [triangle inequality](https://en.wikipedia.org/wiki/Triangle_inequality).
     pub fn fit_sne<F>(&mut self, metric_f: F) -> &mut Self
     where
         F: Fn(&U, &U) -> T + Send + Sync,
         T: FftNum,
         Dim<D>: FftDim,
     {
-        // Perplexity is the only fit parameter to validate here: there is no theta.
-        tsne::check_perplexity(&self.perplexity, &self.data.len());
-
         let n_samples = self.data.len();
+        tsne::check_perplexity(&self.perplexity, &n_samples);
+
         if self.has_cached_affinities(n_samples) {
             return self.run_cached(n_samples, InterpolatedRepulsion::new(), Fit::Interpolated);
         }
 
-        // No cached affinities or mismatched dataset, rebuild.
         let data = self.data;
         // Number of points to consider when approximating the conditional distribution P.
         let n_neighbors: usize = (T::from(3.0).unwrap() * self.perplexity).as_();
-        // Build the vantage point tree on the data set.
         let tree = tsne::vptree::VPTree::new(data, &metric_f);
 
         self.approximate_fit(
@@ -937,9 +839,8 @@ where
         )
     }
 
-    /// Like [`fit_sne`], but uses caller-supplied nearest neighbors instead of a
-    /// vantage point tree, doing no metric evaluations. The `neighbors` table has the
-    /// same shape and guarantees as in [`barnes_hut_with_neighbors`].
+    /// Same as [`fit_sne`], with caller-supplied nearest neighbors in place of the vantage point
+    /// tree search. See [`barnes_hut_with_neighbors`] for the layout of `neighbors`.
     ///
     /// # Panics
     ///
@@ -960,10 +861,8 @@ where
         )
     }
 
-    /// Builds the affinity graph through `fill_neighbors`, normalizes and seeds, then
-    /// runs the optimization loop with `strategy`. The shared body of every approximate
-    /// fit from a freshly built graph, vantage-point-tree or caller-supplied neighbors,
-    /// Barnes-Hut or FIt-SNE.
+    /// Builds the affinity graph with `fill_neighbors`, seeds the embedding, and fits it with
+    /// `strategy`.
     fn approximate_fit<R, F>(
         &mut self,
         n_neighbors: usize,
@@ -976,16 +875,12 @@ where
         F: Fn(&mut tsne::vptree::SearchScratch<T>, usize, &mut [u32], &mut [T]) + Send + Sync,
     {
         let grad_entries = self.build_affinities(n_neighbors, fill_neighbors);
-        // Normalize P, disable the early exaggeration if requested, and seed the embedding.
         self.finalize_p_and_seed(grad_entries);
         self.run_loop(grad_entries, strategy, fit)
     }
 
-    /// Shared body of the two `*_with_neighbors` entry points: validates the neighbor
-    /// table's shape, reuses cached affinities when they encode the same neighbors, and
-    /// otherwise builds the graph from the caller-supplied neighbors and fits with
-    /// `strategy`. The repulsion strategy and the [`Fit`] marker are the only
-    /// differences between the Barnes-Hut and FIt-SNE variants.
+    /// Fits with `strategy` from caller-supplied neighbors, reusing the cached affinities when
+    /// they were built from the same neighbors.
     fn approximate_fit_with_neighbors<R>(
         &mut self,
         neighbors: &[Vec<Neighbor<T>>],
@@ -998,13 +893,10 @@ where
         let n_samples = self.data.len();
         let n_neighbors = self.check_neighbors(neighbors);
 
-        // If cached affinities encode the same neighbors, reuse them. Their indices are
-        // provably valid from the run that produced the cache.
         if self.cached_affinities_match_neighbors(neighbors) {
             return self.run_cached(n_samples, strategy, fit);
         }
 
-        // Cache miss: indices will be dereferenced, validate them.
         self.assert_neighbor_indices_in_range(neighbors);
 
         self.approximate_fit(
@@ -1017,32 +909,20 @@ where
         )
     }
 
-    /// Runs the optimization epoch loop with a pluggable repulsion `strategy`. Called
-    /// after the affinity graph is built, normalized, and the embedding seeded.
-    ///
-    /// `fit` is the marker recorded on completion so [`kl_divergence`] can pick the
-    /// matching cost evaluation.
-    ///
-    /// [`gradient_descent_step`]: tsne::gradient_descent_step
-    /// [`kl_divergence`]: tSNE::kl_divergence
+    /// Runs the optimization loop with `strategy` and records `fit` on completion.
     fn run_loop<R>(&mut self, grad_entries: usize, mut strategy: R, fit: Fit<T>) -> &mut Self
     where
         R: Repulsion<T, D>,
     {
         let n_samples = self.data.len();
-        // Attractive and repulsive force buffers, reused across epochs.
         let mut positive_forces: Vec<T> = vec![T::zero(); grad_entries];
         let mut negative_forces: Vec<T> = vec![T::zero(); grad_entries];
 
-        // The callback is detached from self for the fit so the epoch loop is free
-        // to borrow the other fields mutably; it is put back once the loop ends.
         let (mut epoch_callback, mut snapshot) = self.take_callback_and_snapshot(grad_entries);
 
-        // Loop-invariant.
         let learning_rate = self.resolve_learning_rate(n_samples);
 
         for epoch in 0..self.epochs {
-            // Forces and the reciprocal of the Q normalizer Z from the repulsion strategy.
             let inverse_norm = strategy.step(
                 &self.y,
                 &self.p_rows,
@@ -1052,7 +932,6 @@ where
                 &mut negative_forces,
             );
 
-            // Fuse the gradient (`positive - negative * inverse_norm`) into the update.
             tsne::gradient_descent_step::<T, D>(
                 &mut self.y,
                 &positive_forces,
@@ -1066,28 +945,23 @@ where
                 },
             );
 
-            // Make the solution zero mean.
             tsne::zero_mean::<T, D>(&mut self.y, n_samples);
 
             self.epoch_tail(epoch, &mut epoch_callback, &mut snapshot);
         }
-        // Puts the callback back in place.
         self.epoch_callback = epoch_callback;
-        // Clears buffers used for fitting.
         tsne::clear_buffers(&mut self.dy, &mut self.uy, &mut self.gains);
         self.fit = Some(fit);
 
         self
     }
 
-    /// Returns the affinity graph from the last `barnes_hut` fit in pristine
-    /// (pre-exaggeration) form, or `None` if no Barnes-Hut fit has run.
-    /// Its values sum to approximately 1.
+    /// Returns the affinity graph of the last approximate fit, free of early exaggeration, or
+    /// `None` if no graph has been built. Its values sum to approximately 1.
     pub fn affinities(&self) -> Option<SparseAffinities<T>> {
         if self.p_rows.is_empty() {
             return None;
         }
-        // Undo exaggeration unless stop_lying has already undone it.
         let values = if self.stop_lying_fired {
             self.p_values.clone()
         } else {
@@ -1103,24 +977,18 @@ where
         })
     }
 
-    /// Computes the spectral embedding of the affinity graph and returns it as a
-    /// row-major matrix of `n * D` values, without touching the fitting state. To
-    /// seed a fit with it, use [`spectral_init`] instead, or pass the result to
-    /// [`initial_embedding`].
+    /// Returns the spectral embedding of the affinity graph as a row-major matrix of
+    /// `n_samples * D` values, computed with the default [`SpectralParams`].
     ///
-    /// Runs a Chebyshev-filtered subspace iteration on the shifted similarity
-    /// matrix `M = (I + D^{-1/2} P D^{-1/2}) / 2` with a fixed budget of sparse
-    /// matvecs, extracting the leading nontrivial eigenvector estimates with
-    /// Rayleigh-Ritz projections. The result separates well-connected components
-    /// and is suitable as a t-SNE seed.
+    /// Its columns estimate the leading nontrivial eigenvectors of the symmetrically normalized
+    /// affinity matrix, centered and scaled to the standard deviation set by
+    /// [`SpectralParams::seed_std`].
     ///
-    /// Uses the affinity graph already built by [`barnes_hut`] or provided via
-    /// [`with_affinities`]. Available for the dimensionalities carrying a
-    /// [`SpectralBlock`] impl.
+    /// # Panics
     ///
-    /// [`spectral_init`]: tSNE::spectral_init
-    /// [`initial_embedding`]: tSNE::initial_embedding
-    /// [`barnes_hut`]: tSNE::barnes_hut
+    /// If no affinity graph has been built by an approximate fit or injected with
+    /// [`with_affinities`].
+    ///
     /// [`with_affinities`]: tSNE::with_affinities
     pub fn spectral_embedding(&self) -> Vec<T>
     where
@@ -1146,10 +1014,8 @@ where
         )
     }
 
-    /// Injects a previously extracted affinity graph. The next `barnes_hut`
-    /// call will reuse it and skip the neighbor search.
-    ///
-    /// [`barnes_hut`]: tSNE::barnes_hut
+    /// Injects a previously extracted affinity graph, which the next approximate fit reuses in
+    /// place of the nearest neighbors search.
     pub fn with_affinities(&mut self, affinities: SparseAffinities<T>) -> &mut Self {
         self.perplexity = affinities.perplexity;
         self.p_rows = affinities.rows;
@@ -1160,8 +1026,8 @@ where
         self
     }
 
-    /// Builds the sparse, symmetric affinity graph `P` shared by every approximate
-    /// fitting strategy.
+    /// Builds the sparse, symmetric affinity graph P and returns the number of values of the
+    /// embedding.
     ///
     /// # Arguments
     ///
@@ -1172,35 +1038,22 @@ where
     where
         F: Fn(&mut tsne::vptree::SearchScratch<T>, usize, &mut [u32], &mut [T]) + Send + Sync,
     {
-        let n_samples = self.data.len(); // Number of samples in data.
-        // Number of entries in gradient and gains matrices.
+        let n_samples = self.data.len();
         let grad_entries = n_samples * D;
-        // Number of entries in pairwise measures matrices.
         let pairwise_entries = n_samples * n_neighbors;
 
-        // Prepare buffers. The approximate update fuses the gradient into the gradient-descent step,
-        // so unlike `exact` it never materializes a gradient buffer: allocate only the embedding,
-        // momentum buffer, and gains, leaving `dy` empty.
         self.y.resize(grad_entries, T::zero());
         self.uy.resize(grad_entries, T::zero());
         self.gains.resize(grad_entries, T::one());
-        // The P distribution values are restricted to a subset of size n_neighbors for each input
-        // sample.
         self.p_values.resize(pairwise_entries, T::zero());
 
-        // This vector is used to keep track of the indexes for each nearest neighbors of each
-        // sample. There's a one to one correspondence between the elements of p_columns
-        // an the elements of p_values: for each row i of length n_neighbors of such matrices it
-        // holds that p_columns[i][j] corresponds to the index sample which contributes
-        // to p_values[i][j]. This vector is freed inside symmetrize_sparse_matrix.
+        // Indices of the nearest neighbors of each sample.
         let mut p_columns: Vec<u32> = vec![0u32; pairwise_entries];
 
-        // Fill the neighbor rows, then fit the per-point Gaussian bandwidth.
         {
-            // Distances buffer.
             let mut distances: Vec<T> = vec![T::zero(); pairwise_entries];
 
-            let perplexity = &self.perplexity; // Immutable borrow must be outside.
+            let perplexity = &self.perplexity;
             self.p_values
                 .par_chunks_mut(n_neighbors)
                 .zip(distances.par_chunks_mut(n_neighbors))
@@ -1209,7 +1062,6 @@ where
                 .for_each_init(
                     tsne::vptree::SearchScratch::default,
                     |scratch, (index, ((p_values_row, distances_row), p_columns_row))| {
-                        // Writes the indices and the distances of the nearest neighbors of the sample.
                         fill_neighbors(scratch, index, p_columns_row, distances_row);
                         debug_assert!(!p_columns_row.contains(&(index as u32)));
                         tsne::search_beta(p_values_row, distances_row, perplexity);
@@ -1217,10 +1069,8 @@ where
                 );
         }
 
-        // Free whatever the filler owns (the vantage point tree) before training.
         drop(fill_neighbors);
 
-        // Symmetrize sparse P matrix.
         tsne::symmetrize_sparse_matrix(
             &mut self.p_rows,
             &mut self.p_columns,
@@ -1230,20 +1080,13 @@ where
             &n_neighbors,
         );
 
-        // Record the perplexity used so a later change invalidates the cache.
         self.cached_perplexity = Some(self.perplexity);
 
         grad_entries
     }
 
-    /// Detaches the epoch callback from `self` for the duration of a fit, so the
-    /// epoch loop is free to borrow the other fields mutably. Returns it together
-    /// with the scratch buffer its snapshots are copied into, empty when there is
-    /// no callback. The caller restores the callback once the loop ends.
-    ///
-    /// # Arguments
-    ///
-    /// `grad_entries` - length of the embedding, i.e. the size of the snapshot buffer.
+    /// Takes the epoch callback out of `self`, returning it with the buffer its snapshots are
+    /// copied into.
     fn take_callback_and_snapshot(
         &mut self,
         grad_entries: usize,
@@ -1257,18 +1100,8 @@ where
         (epoch_callback, snapshot)
     }
 
-    /// Shared tail of each training epoch: stops the early exaggeration at the
-    /// right epoch, switches momentum, and fires the epoch callback.
-    ///
-    /// # Arguments
-    ///
-    /// * `epoch` - zero-based index of the epoch that just completed.
-    ///
-    /// * `epoch_callback` - callback detached from `self` for the fit, invoked
-    ///   here with a snapshot of the current embedding.
-    ///
-    /// * `snapshot` - scratch buffer the embedding is copied into before being
-    ///   handed to the callback. Unused when there is no callback.
+    /// Stops the early exaggeration and switches the momentum when `epoch` calls for it, then
+    /// invokes the epoch callback.
     fn epoch_tail(
         &mut self,
         epoch: usize,
@@ -1288,7 +1121,7 @@ where
         }
     }
 
-    /// Validates `theta` and the perplexity before any expensive setup.
+    /// Checks `theta` and the perplexity.
     fn validate_fit_params(&self, theta: T) {
         assert!(
             theta > T::zero(),
@@ -1298,16 +1131,14 @@ where
         tsne::check_perplexity(&self.perplexity, &self.data.len());
     }
 
-    /// Returns true if cached affinities match the current dataset.
+    /// Returns whether the cached affinities match the dataset and the perplexity.
     fn has_cached_affinities(&self, n_samples: usize) -> bool {
         !self.p_rows.is_empty()
             && self.p_rows.len() == n_samples + 1
             && self.cached_perplexity == Some(self.perplexity)
     }
 
-    /// Returns true if cached affinities encode the same neighbor indices as
-    /// the provided neighbors slice. Returns false if affinities are absent
-    /// or neighbors differ.
+    /// Returns whether the cached affinities were built from `neighbors`.
     fn cached_affinities_match_neighbors(&self, neighbors: &[Vec<Neighbor<T>>]) -> bool {
         if self.p_rows.is_empty()
             || self.p_rows.len() != neighbors.len() + 1
@@ -1329,11 +1160,8 @@ where
         })
     }
 
-    /// Prepares the optimization buffers and seeds the embedding when reusing a
-    /// cached affinity graph, returning the embedding length `n_samples * D`.
-    ///
-    /// Shared by the Barnes-Hut and FIt-SNE cached paths, which differ only in the loop that
-    /// follows.
+    /// Prepares the buffers and seeds the embedding for a fit over the cached affinities,
+    /// returning the number of values of the embedding.
     fn prepare_cached(&mut self, n_samples: usize) -> usize {
         self.stop_lying_fired = false;
         let grad_entries = n_samples * D;
@@ -1345,9 +1173,7 @@ where
         grad_entries
     }
 
-    /// Reuses the cached affinity graph: prepares the optimization buffers, seeds the
-    /// embedding, and runs the loop with `strategy`. Shared by the Barnes-Hut and
-    /// FIt-SNE cached paths, which differ only in the strategy and the [`Fit`] marker.
+    /// Fits with `strategy` over the cached affinities.
     fn run_cached<R>(&mut self, n_samples: usize, strategy: R, fit: Fit<T>) -> &mut Self
     where
         R: Repulsion<T, D>,
@@ -1358,6 +1184,7 @@ where
     }
 }
 
+/// Copies the neighbors of sample `index` into the output rows.
 #[inline]
 fn copy_neighbor_row<T: Copy>(
     neighbors: &[Vec<Neighbor<T>>],

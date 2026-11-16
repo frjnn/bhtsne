@@ -1,9 +1,8 @@
-//! 2D Morton codec: 32 bits per axis (lossless for `f32`).
+//! 2D Morton codec, 32 bits per axis.
 
 use super::{Dim, Morton};
 
-/// Spreads the low 32 bits of `x` into the even bit positions (one zero gap between each), the
-/// 2D Morton building block.
+/// Spreads the low 32 bits of `x` into the even bit positions.
 #[inline]
 const fn part_1by1(mut x: u64) -> u64 {
     x &= 0x0000_0000_ffff_ffff;
@@ -15,7 +14,7 @@ const fn part_1by1(mut x: u64) -> u64 {
     (x | (x << 1)) & 0x5555_5555_5555_5555
 }
 
-/// Inverse of [`part_1by1`]: gathers the even bit positions back into the low 32 bits.
+/// Gathers the even bit positions of `x` into the low 32 bits.
 #[inline]
 const fn compact_1by1(mut x: u64) -> u64 {
     x &= 0x5555_5555_5555_5555;
@@ -64,8 +63,6 @@ mod tests {
         }
     }
 
-    /// On a 2x2 grid the codes must be `0, 1, 2, 3` for `(0,0), (1,0), (0,1), (1,1)`, the canonical
-    /// Z-order with the first axis varying fastest.
     #[test]
     fn encode_matches_known_z_order_2d() {
         assert_eq!(Dim::<2>::encode([0, 0]), 0);
@@ -74,24 +71,19 @@ mod tests {
         assert_eq!(Dim::<2>::encode([1, 1]), 3);
     }
 
-    /// Sorting points by code must group them by shared high-bit prefix: two points in the same
-    /// top-level quadrant must sort adjacently relative to one in a different quadrant.
     #[test]
     fn sorting_by_code_yields_z_order() {
-        // Quantized so the top bit per axis selects the quadrant (bit 31 for D = 2).
         let top = 1u32 << 31;
         let lower_left = Dim::<2>::encode([1, 1]);
         let lower_left_2 = Dim::<2>::encode([5, 7]);
         let upper_right = Dim::<2>::encode([top, top]);
         let mut codes = [upper_right, lower_left_2, lower_left];
         codes.sort_unstable();
-        // The two lower-left points (small codes) precede the upper-right point.
         assert!(codes[0] < codes[2]);
         assert_eq!(codes[2], upper_right);
         assert!(codes[0] == lower_left && codes[1] == lower_left_2);
     }
 
-    /// Quantization maps the box corners to the first and last buckets and is monotone.
     #[test]
     fn quantize_spans_the_bucket_range() {
         let min = [0.0f32, -2.0];
@@ -110,7 +102,6 @@ mod tests {
         assert!(mid[1] > 0 && mid[1] < max_bucket as u32);
     }
 
-    /// A degenerate zero-width axis collapses every point to bucket zero on that axis.
     #[test]
     fn quantize_handles_zero_width_axis() {
         let min = [1.0f32, 5.0];

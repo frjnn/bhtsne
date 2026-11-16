@@ -1,10 +1,4 @@
-//! Per-epoch repulsion strategies for the approximate fitting loop.
-//!
-//! The attractive force, the fused gradient-descent update, and the zero-mean
-//! recentering around it are identical across approximate fits; only the way the
-//! repulsive forces and the `Q` normalizer `Z` are approximated differs. That
-//! difference is captured by the [`Repulsion`] trait, implemented here by the
-//! Barnes-Hut and FIt-SNE strategies.
+//! Repulsion strategies of the approximate fits.
 
 use std::{
     iter::Sum,
@@ -22,12 +16,7 @@ use rayon::{
 
 use crate::tsne;
 
-/// Per-epoch repulsion strategy: produces the attractive and repulsive force rows
-/// for the current embedding and the reciprocal of the `Q` normalizer `Z`, and
-/// evaluates the matching KL divergence. The generic `tSNE::run_loop` owns one of
-/// these; the attractive force, the fused gradient-descent update, and the zero-mean
-/// recentering around it are identical across strategies, so only this trait differs
-/// between the Barnes-Hut and FIt-SNE paths.
+/// Approximation of the repulsive forces of a fitting epoch.
 pub(crate) trait Repulsion<T, const D: usize> {
     /// Fills the attractive (`positive`) and repulsive (`negative`) force rows for
     /// the current embedding `y` and returns the reciprocal of the `Q` normalizer `Z`.
@@ -41,8 +30,7 @@ pub(crate) trait Repulsion<T, const D: usize> {
         negative: &mut [T],
     ) -> T;
 
-    /// Evaluates the KL divergence (the t-SNE loss) of the current embedding under
-    /// this strategy's repulsion approximation.
+    /// Returns the Kullback-Leibler divergence of the embedding `y`.
     fn error(
         &self,
         p_rows: &[usize],
@@ -53,21 +41,18 @@ pub(crate) trait Repulsion<T, const D: usize> {
     ) -> T;
 }
 
-/// Barnes-Hut repulsion. A Morton arena summarizes the repulsive forces, computed in
-/// the same fused parallel pass as the attractive forces and the per-sample `Q`
-/// contributions, the latter reduced into `Z` afterwards.
+/// Barnes-Hut repulsion, summarizing the repulsive forces over a Morton linear tree.
 pub(crate) struct BarnesHutRepulsion<T, W, const D: usize>
 where
     W: barnes_hut_tree::MortonWord,
 {
-    /// Morton arena, rebuilt over the embedding each epoch so its buffers persist.
+    /// Tree over the current embedding.
     arena: barnes_hut_tree::BarnesHutTree<T, W, D>,
-    /// Per-sample contribution to the `Q` normalizer, reduced after the force pass.
-    /// Sized to the sample count on the first epoch and reused thereafter.
+    /// Contribution of each sample to the `Q` normalizer `Z`.
     q_sums: Vec<T>,
-    /// Approximation accuracy, retained for the KL-divergence evaluation.
+    /// Accuracy of the approximation.
     theta: T,
-    /// `theta` squared, the form the cell-acceptance test compares against.
+    /// `theta` squared.
     theta_sq: T,
 }
 
@@ -102,16 +87,9 @@ where
         negative: &mut [T],
     ) -> T {
         let n_samples = y.len() / D;
-        // Rebuild the Morton arena over the current embedding.
         self.arena.rebuild_uniform(y);
         self.q_sums.resize(n_samples, T::zero());
 
-        // Barnes-Hut forces in parallel: a positive and negative chunk per sample, plus its
-        // `q_sum` term. The attractive pass reads coordinates directly, the repulsive pass walks
-        // the arena with a fixed-size stack. The stack lives in the `for_each_init` state, a
-        // stack-allocated array so the traversal never touches the heap: rayon calls the init
-        // once per work split, so a heap stack here would allocate per split and collapse the
-        // scaling at high thread counts.
         let theta_sq = self.theta_sq;
         let arena = &self.arena;
         positive
@@ -129,7 +107,6 @@ where
                 },
                 |(edge_row, nonedge_row, stack),
                  (index, ((positive_out, negative_out), q_sum_out))| {
-                    // Write each output row once to avoid false sharing.
                     *edge_row = [T::zero(); D];
                     *nonedge_row = [T::zero(); D];
                     let mut q_sum = T::zero();
@@ -150,8 +127,6 @@ where
                 },
             );
 
-        // Sequential q_sum: barrier-free and negligible against the forces. The reciprocal lets
-        // the fused update multiply instead of dividing per value.
         let q_sum: T = self.q_sums.iter().copied().sum();
 
         Float::recip(q_sum)
@@ -171,11 +146,9 @@ where
     }
 }
 
-/// FIt-SNE repulsion. The attractive forces come from the sparse graph exactly as in
-/// the Barnes-Hut path, while the repulsive forces and the `Q` normalizer come from
-/// FFT-accelerated interpolation on an equal-spaced grid.
+/// FIt-SNE repulsion, interpolating the repulsive forces on an equispaced grid with a fast
+/// Fourier transform.
 pub(crate) struct InterpolatedRepulsion<T: FftNum, const D: usize> {
-    /// Interpolation workspace, grown in place as the embedding spreads.
     interpolant: tsne::interpolation::Interpolant<T, D>,
 }
 
@@ -213,8 +186,6 @@ where
         negative: &mut [T],
     ) -> T {
         let n_samples = y.len() / D;
-        // Attractive (positive) forces from the sparse graph, parallel per sample.
-        // Identical to the Barnes-Hut edge forces, hence the shared routine.
         positive
             .par_chunks_mut(D)
             .enumerate()
@@ -223,7 +194,6 @@ where
                 tsne::compute_edge_forces::<T, D>(index, y, p_rows, p_columns, p_values, row);
             });
 
-        // Repulsive (negative) forces and the Q normalizer Z via FFT interpolation.
         let mut z = T::zero();
         self.interpolant
             .repulsive_forces(y, n_samples, negative, &mut z);

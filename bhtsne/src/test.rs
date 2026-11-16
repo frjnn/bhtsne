@@ -25,14 +25,12 @@ fn learning_rate_defaults_to_unset() {
 
 #[test]
 fn auto_learning_rate_hits_the_floor_for_small_n() {
-    // 100 / 12 / 4 is about 2.08, well below the floor, so the rate clamps to 50.
     let tsne: tSNE<f32, f32> = tSNE::new(&[0.]);
     assert_eq!(tsne.resolve_learning_rate(100), 50.0);
 }
 
 #[test]
 fn auto_learning_rate_scales_with_n() {
-    // Above the floor the rate is exactly n / early_exaggeration / 4.
     let tsne: tSNE<f32, f32> = tSNE::new(&[0.]);
     assert_eq!(tsne.resolve_learning_rate(120_000), 120_000.0 / 12.0 / 4.0);
 }
@@ -51,15 +49,11 @@ fn auto_learning_rate_is_coupled_to_early_exaggeration() {
     let with_default = tsne.resolve_learning_rate(120_000);
     tsne.early_exaggeration(6.0);
     let with_half = tsne.resolve_learning_rate(120_000);
-    // Halving the exaggeration doubles the auto rate (both are above the floor).
     assert_eq!(with_half, 2.0 * with_default);
 }
 
-/// Calibration guard: at n = 10000 with the default factor the auto rate lands
-/// near the historical fixed 200, confirming the divisor convention. A wrong
-/// divisor would move this far out of band.
 #[test]
-fn auto_learning_rate_matches_historical_default_at_ten_thousand() {
+fn auto_learning_rate_at_ten_thousand() {
     let tsne: tSNE<f32, f32> = tSNE::new(&[0.]);
     let rate = tsne.resolve_learning_rate(10_000);
     assert!(
@@ -167,8 +161,6 @@ fn kl_divergence_after_barnes_hut_is_finite_and_nonnegative() {
     assert!(kl.is_finite() && kl >= 0.0, "{kl}");
 }
 
-/// Smoke test for the arena build and the force and reduction passes: the embedding stays finite
-/// and correctly sized after a short Barnes-Hut fit.
 #[test]
 fn parallel_barnes_hut_build_smoke() {
     const N: usize = 160;
@@ -262,9 +254,6 @@ fn barnes_hut_tsne() {
     assert!(tsne.kl_divergence().unwrap() < 5.0);
 }
 
-/// The epoch callback must be invoked once per epoch, in order, with a snapshot
-/// of the embedding whose final value matches the result of `embedding`, and it
-/// must survive the fitting so that subsequent runs can reuse it.
 #[test]
 fn epoch_callback_reports_each_barnes_hut_epoch() {
     const N: usize = 60;
@@ -295,7 +284,6 @@ fn epoch_callback_reports_each_barnes_hut_epoch() {
                     .sum::<f32>()
                     .sqrt()
             });
-        // The callback must be put back in place once the fitting is over.
         assert!(tsne.epoch_callback.is_some());
         tsne.embedding()
     };
@@ -304,8 +292,6 @@ fn epoch_callback_reports_each_barnes_hut_epoch() {
     assert_eq!(last_snapshot, embedding);
 }
 
-/// Same as `epoch_callback_reports_each_barnes_hut_epoch` for the exact version
-/// of the algorithm.
 #[test]
 fn epoch_callback_reports_each_exact_epoch() {
     const N: usize = 60;
@@ -335,7 +321,6 @@ fn epoch_callback_reports_each_exact_epoch() {
                     .map(|(a, b)| (a - b).powi(2))
                     .sum()
             });
-        // The callback must be put back in place once the fitting is over.
         assert!(tsne.epoch_callback.is_some());
         tsne.embedding()
     };
@@ -344,11 +329,6 @@ fn epoch_callback_reports_each_exact_epoch() {
     assert_eq!(last_snapshot, embedding);
 }
 
-/// The epoch callback is invoked only on the fitting thread, so it need not be
-/// `Send` or `Sync`. A closure capturing an `Rc<RefCell<_>>` is neither, which the
-/// previous bound rejected; this is exactly the shape a single threaded wasm
-/// worker needs to forward progress. If the bound ever tightened again, this test
-/// would fail to compile.
 #[test]
 fn epoch_callback_accepts_non_send_closure() {
     use std::cell::RefCell;
@@ -361,7 +341,6 @@ fn epoch_callback_accepts_non_send_closure() {
     let data = lcg_samples(N, DIM, 7);
     let samples: Vec<&[f32]> = data.chunks(DIM).collect();
 
-    // `Rc<RefCell<_>>` is neither `Send` nor `Sync`, so this closure is `!Send`.
     let epochs_seen = Rc::new(RefCell::new(Vec::<usize>::new()));
     let sink = Rc::clone(&epochs_seen);
 
@@ -386,8 +365,6 @@ fn epoch_callback_accepts_non_send_closure() {
     );
 }
 
-/// A warm started fit must begin from the supplied embedding: the first epoch
-/// stays close to the seed, far closer than a random init near the origin would.
 #[test]
 fn warm_start_begins_from_initial_embedding_barnes_hut() {
     const N: usize = 60;
@@ -396,7 +373,6 @@ fn warm_start_begins_from_initial_embedding_barnes_hut() {
     let data = lcg_samples(N, DIM, 7);
     let samples: Vec<&[f32]> = data.chunks(DIM).collect();
 
-    // A plausible layout to continue from.
     let seed = {
         let mut tsne: tSNE<f32, &[f32]> = tSNE::new(&samples);
         tsne.perplexity(PERPLEXITY)
@@ -443,8 +419,6 @@ fn warm_start_begins_from_initial_embedding_barnes_hut() {
         "first epoch strayed {displacement} from the seed, its bounding box diagonal is {diagonal}"
     );
 
-    // A random initialization concentrates every point around the origin, so
-    // its mean displacement from the seed is the mean seed point norm.
     let origin = vec![0.0_f32; seed.len()];
     let random_displacement = mean_point_distance(&origin, &seed, dim);
     assert!(
@@ -453,8 +427,6 @@ fn warm_start_begins_from_initial_embedding_barnes_hut() {
     );
 }
 
-/// Same as `warm_start_begins_from_initial_embedding_barnes_hut` for the exact
-/// version of the algorithm.
 #[test]
 fn warm_start_begins_from_initial_embedding_exact() {
     const N: usize = 60;
@@ -463,7 +435,6 @@ fn warm_start_begins_from_initial_embedding_exact() {
     let data = lcg_samples(N, DIM, 7);
     let samples: Vec<&[f32]> = data.chunks(DIM).collect();
 
-    // A plausible layout to continue from.
     let seed = {
         let mut tsne: tSNE<f32, &[f32]> = tSNE::new(&samples);
         tsne.perplexity(PERPLEXITY)
@@ -508,8 +479,6 @@ fn warm_start_begins_from_initial_embedding_exact() {
         "first epoch strayed {displacement} from the seed, its bounding box diagonal is {diagonal}"
     );
 
-    // A random initialization concentrates every point around the origin, so
-    // its mean displacement from the seed is the mean seed point norm.
     let origin = vec![0.0_f32; seed.len()];
     let random_displacement = mean_point_distance(&origin, &seed, dim);
     assert!(
@@ -518,14 +487,13 @@ fn warm_start_begins_from_initial_embedding_exact() {
     );
 }
 
-/// Exact squared-euclidean distance used by the early-exaggeration fits below.
+/// Squared euclidean distance between two samples.
 fn squared_euclidean(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| (x - y).powi(2)).sum()
 }
 
-/// Runs a short exact fit from a fixed seed and returns the embedding snapshot at
-/// the end of epoch `capture`, so two configurations can be compared at the same
-/// point of the optimization. `configure` sets the knob under test.
+/// Runs an exact fit configured by `configure` from a fixed seed and returns the
+/// embedding at the end of epoch `capture`.
 fn exact_snapshot_at<F>(capture: usize, configure: F) -> Vec<f32>
 where
     F: FnOnce(&mut tSNE<'_, f32, &[f32]>),
@@ -554,15 +522,8 @@ where
     snapshot
 }
 
-/// Setting the factor to its default `12.0` explicitly must match leaving it
-/// unset, so existing callers see no behavior change. The two runs execute the
-/// same arithmetic, so they may differ only by parallel-reduction noise, far
-/// below the embedding scale.
 #[test]
 fn early_exaggeration_explicit_twelve_matches_default() {
-    // Compare after a single step: the optimizer is chaotic, so even identical
-    // arithmetic diverges macroscopically over many epochs once parallel-reduction
-    // noise is amplified. One step isolates the behavior from that amplification.
     let default_run = exact_snapshot_at(0, |_tsne| {});
     let explicit_run = exact_snapshot_at(0, |tsne| {
         tsne.early_exaggeration(12.0);
@@ -577,9 +538,6 @@ fn early_exaggeration_explicit_twelve_matches_default() {
     );
 }
 
-/// The factor must reach the optimizer: two fits differing only in
-/// `early_exaggeration` pull the embedding apart by different amounts in the
-/// early epochs, so their first-epoch snapshots are measurably different.
 #[test]
 fn early_exaggeration_changes_early_embedding() {
     let strong = exact_snapshot_at(0, |tsne| {
@@ -598,9 +556,6 @@ fn early_exaggeration_changes_early_embedding() {
     );
 }
 
-/// `early_exaggeration(1.0)` is a second way to express "no exaggeration": it must
-/// produce the same first epoch as `stop_lying_epoch(0)`, which normalizes then
-/// undoes the lying immediately. Both leave the `P` distribution unexaggerated.
 #[test]
 fn early_exaggeration_one_matches_stop_lying_zero() {
     let no_exaggeration = exact_snapshot_at(0, |tsne| {
@@ -619,8 +574,6 @@ fn early_exaggeration_one_matches_stop_lying_zero() {
     );
 }
 
-/// The Barnes-Hut fit must reject a seed whose length does not match
-/// `n_samples * D`.
 #[test]
 #[should_panic(expected = "initial embedding has")]
 fn warm_start_rejects_wrong_length_barnes_hut() {
@@ -644,8 +597,6 @@ fn warm_start_rejects_wrong_length_barnes_hut() {
         });
 }
 
-/// The exact fit carries its own length check, exercise it independently of the
-/// Barnes-Hut one.
 #[test]
 #[should_panic(expected = "initial embedding has")]
 fn warm_start_rejects_wrong_length_exact() {
@@ -668,8 +619,6 @@ fn warm_start_rejects_wrong_length_exact() {
         });
 }
 
-/// The seed is consumed by the fit, so a second fit with no new seed falls back
-/// to a random init near the origin rather than reusing the old seed.
 #[test]
 fn warm_start_seed_is_consumed_by_the_fit() {
     const N: usize = 60;
@@ -699,7 +648,6 @@ fn warm_start_seed_is_consumed_by_the_fit() {
         .epochs(1)
         .initial_embedding(&seed[..]);
 
-    // First fit consumes the seed.
     tsne.barnes_hut(THETA, |sample_a, sample_b| {
         sample_a
             .iter()
@@ -708,10 +656,8 @@ fn warm_start_seed_is_consumed_by_the_fit() {
             .sum::<f32>()
             .sqrt()
     });
-    // The builder slot must be empty again.
     assert!(tsne.initial_embedding.is_none());
 
-    // Second fit, no new seed: it must random init, not continue from the seed.
     tsne.epochs(1)
         .epoch_callback(|epoch, snapshot| {
             if epoch == 0 {
@@ -726,8 +672,6 @@ fn warm_start_seed_is_consumed_by_the_fit() {
                 .sum::<f32>()
                 .sqrt()
         });
-    // The callback keeps a mutable borrow of the snapshot for as long as tsne
-    // lives, drop it so the snapshot can be read.
     drop(tsne);
 
     let dim = NO_DIMS as usize;
@@ -740,10 +684,6 @@ fn warm_start_seed_is_consumed_by_the_fit() {
     );
 }
 
-/// A stop lying epoch of zero must mean no early exaggeration at all. Two warm
-/// started single epoch runs, one with the exaggeration off and one with it on,
-/// must take differently sized first steps, since the momentum buffer is zero at
-/// epoch 0 the two differ by the exaggeration factor alone.
 #[test]
 fn stop_lying_epoch_zero_skips_exaggeration_barnes_hut() {
     const N: usize = 60;
@@ -752,7 +692,6 @@ fn stop_lying_epoch_zero_skips_exaggeration_barnes_hut() {
     let data = lcg_samples(N, DIM, 7);
     let samples: Vec<&[f32]> = data.chunks(DIM).collect();
 
-    // A plausible layout to continue from.
     let seed = {
         let mut tsne: tSNE<f32, &[f32]> = tSNE::new(&samples);
         tsne.perplexity(PERPLEXITY)
@@ -799,8 +738,6 @@ fn stop_lying_epoch_zero_skips_exaggeration_barnes_hut() {
     );
 }
 
-/// Same as `stop_lying_epoch_zero_skips_exaggeration_barnes_hut` for the exact
-/// version of the algorithm.
 #[test]
 fn stop_lying_epoch_zero_skips_exaggeration_exact() {
     const N: usize = 60;
@@ -809,7 +746,6 @@ fn stop_lying_epoch_zero_skips_exaggeration_exact() {
     let data = lcg_samples(N, DIM, 7);
     let samples: Vec<&[f32]> = data.chunks(DIM).collect();
 
-    // A plausible layout to continue from.
     let seed = {
         let mut tsne: tSNE<f32, &[f32]> = tSNE::new(&samples);
         tsne.perplexity(PERPLEXITY)
@@ -854,7 +790,7 @@ fn stop_lying_epoch_zero_skips_exaggeration_exact() {
     );
 }
 
-/// Euclidean distance between two samples, the metric the Barnes-Hut tests use.
+/// Euclidean distance between two samples.
 fn euclidean(a: &[f32], b: &[f32]) -> f32 {
     a.iter()
         .zip(b.iter())
@@ -864,7 +800,7 @@ fn euclidean(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Exact k nearest neighbors per sample, sorted by ascending distance, excluding
-/// self: the same set the vantage point tree finds.
+/// self.
 fn brute_force_neighbors(samples: &[&[f32]], n_neighbors: usize) -> Vec<Vec<Neighbor<f32>>> {
     (0..samples.len())
         .map(|i| {
@@ -882,11 +818,6 @@ fn brute_force_neighbors(samples: &[&[f32]], n_neighbors: usize) -> Vec<Vec<Neig
         .collect()
 }
 
-/// Fed the neighbors the tree would find, `barnes_hut_with_neighbors` reproduces the `barnes_hut`
-/// embedding. The parallel reductions are not bit-reproducible across thread schedules (rayon's
-/// float reduction order depends on work-stealing), so the two paths are compared on a single-thread
-/// pool, which still verifies that the supplied-neighbors entry point matches the vantage-point-tree
-/// path exactly.
 #[test]
 fn barnes_hut_with_neighbors_matches_vptree_path() {
     const N: usize = 80;
@@ -895,13 +826,11 @@ fn barnes_hut_with_neighbors_matches_vptree_path() {
     let data = lcg_samples(N, DIM, 11);
     let samples: Vec<&[f32]> = data.chunks(DIM).collect();
 
-    // A seed so both fits start from the very same embedding.
     let seed = lcg_samples(N, NO_DIMS as usize, 99);
 
     let n_neighbors = (3.0 * PERPLEXITY) as usize;
     let neighbors = brute_force_neighbors(&samples, n_neighbors);
 
-    // A single-thread pool makes the reductions deterministic, so the two paths are bit-comparable.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
@@ -929,7 +858,6 @@ fn barnes_hut_with_neighbors_matches_vptree_path() {
     assert_eq!(candidate, reference);
 }
 
-/// Ragged neighbor rows must be rejected.
 #[test]
 #[should_panic(expected = "same length")]
 fn barnes_hut_with_neighbors_rejects_ragged_rows() {
@@ -941,7 +869,6 @@ fn barnes_hut_with_neighbors_rejects_ragged_rows() {
 
     let n_neighbors = (3.0 * PERPLEXITY) as usize;
     let mut neighbors = brute_force_neighbors(&samples, n_neighbors);
-    // Make one row shorter than the others.
     neighbors[0].pop();
 
     let mut tsne: tSNE<f32, &[f32]> = tSNE::new(&samples);
@@ -950,7 +877,6 @@ fn barnes_hut_with_neighbors_rejects_ragged_rows() {
         .barnes_hut_with_neighbors(THETA, &neighbors);
 }
 
-/// An out-of-range neighbor index must be rejected up front.
 #[test]
 #[should_panic(expected = "out of range")]
 fn barnes_hut_with_neighbors_rejects_out_of_range_index() {
@@ -962,7 +888,6 @@ fn barnes_hut_with_neighbors_rejects_out_of_range_index() {
 
     let n_neighbors = (3.0 * PERPLEXITY) as usize;
     let mut neighbors = brute_force_neighbors(&samples, n_neighbors);
-    // Point one neighbor at a sample that does not exist.
     neighbors[0][0].index = N;
 
     let mut tsne: tSNE<f32, &[f32]> = tSNE::new(&samples);
@@ -971,7 +896,7 @@ fn barnes_hut_with_neighbors_rejects_out_of_range_index() {
         .barnes_hut_with_neighbors(THETA, &neighbors);
 }
 
-/// Deterministic LCG data so the tests need no RNG dependency.
+/// Pseudo random samples from a linear congruential generator.
 fn lcg_samples(n: usize, dim: usize, mut state: u64) -> Vec<f32> {
     let mut data = Vec::with_capacity(n * dim);
     for _ in 0..n * dim {
@@ -1013,19 +938,8 @@ fn bounding_box_diagonal(points: &[f32], dim: usize) -> f32 {
         .sqrt()
 }
 
-/// Regression test for the Gaussian bandwidth binary search.
-///
-/// When the neighbor distances are heterogeneous and noticeably larger than
-/// 1, matching the target perplexity requires a bandwidth beta well below 1.
-/// The descent path of the search (taken while no lower bracket is known yet)
-/// must therefore be able to shrink beta indefinitely. Releases 0.5.0-0.5.2
-/// clamped it at 0.5 and releases 0.5.3-0.5.4 moved beta upwards instead
-/// (a constant named `zero_point_five` was set to 5.0), making the search
-/// diverge and the conditional distribution degenerate.
 #[test]
 fn search_beta_converges_when_optimal_beta_below_one() {
-    // 90 neighbours (3 * perplexity) with squared distances spread over
-    // [20, 120]: the optimal beta for perplexity 30 is roughly 0.08.
     let distances_row: Vec<f64> = (0..90)
         .map(|i| (20.0 + 100.0 * (i as f64 + 1.0) / 90.0_f64).sqrt())
         .collect();
@@ -1034,8 +948,6 @@ fn search_beta_converges_when_optimal_beta_below_one() {
 
     tsne::search_beta(&mut p_values_row, &distances_row, &perplexity);
 
-    // The effective number of neighbours encoded by the row, exp(H(P)),
-    // must match the requested perplexity.
     let entropy: f64 = p_values_row
         .iter()
         .copied()
@@ -1050,16 +962,11 @@ fn search_beta_converges_when_optimal_beta_below_one() {
     );
 }
 
-/// End-to-end regression test: two trivially separable clusters whose
-/// coordinates are large enough that the bandwidth search must go below
-/// beta = 1. A correct t-SNE is invariant to uniform input rescaling, so the
-/// embedding must separate the clusters just as it does for small inputs.
 #[test]
 fn barnes_hut_separates_clusters_at_large_input_scale() {
     const N_PER_CLUSTER: usize = 150;
     const DIM: usize = 10;
 
-    // Deterministic LCG so the test needs no RNG dependency.
     let mut state = 42_u64;
     let mut next = move || {
         state = state
@@ -1092,8 +999,6 @@ fn barnes_hut_separates_clusters_at_large_input_scale() {
         });
     let embedding = tsne.embedding();
 
-    // For every point, the nearest embedded neighbor must belong to the
-    // same cluster for at least 95% of the points.
     let n = 2 * N_PER_CLUSTER;
     let mut same_cluster = 0;
     for i in 0..n {
@@ -1121,12 +1026,6 @@ fn barnes_hut_separates_clusters_at_large_input_scale() {
     );
 }
 
-/// With neighbours supplied (so the vantage point tree's randomness is out of the picture) and a
-/// fixed seed, two Barnes-Hut runs must land in the same place. Determinism is relaxed for the
-/// arena (unstable sort, plain parallel reductions), so this is a tolerance check rather than a
-/// bit-for-bit one: the two embeddings must agree to within a small fraction of the embedding
-/// scale, which a correct and stable optimization satisfies. N is above the parallel code
-/// threshold, so the build runs in parallel.
 #[test]
 fn barnes_hut_is_stable_run_to_run() {
     const N: usize = 600;
@@ -1156,13 +1055,6 @@ fn barnes_hut_is_stable_run_to_run() {
     );
 }
 
-/// Regression test for the parallel build, white box, the phantom-mass class. A corrupted
-/// aggregation that counts mass a cell does not hold (an empty orthant, a stale cursor) drags the
-/// cell centre of mass off, which this catches: every cell centre of mass must lie within its own
-/// Morton cell. Morton quantization makes point conservation automatic, which `BarnesHutTree::new` asserts
-/// (the leaf masses sum to `n`), so the root mass equalling `n` confirms no point was lost or
-/// invented. The cloud is offset far from the origin so any centre of mass dragged toward it lands
-/// outside its cell. N is above the parallel code threshold.
 #[test]
 fn arena_build_maintains_invariants() {
     const N: usize = 2_000;
@@ -1176,9 +1068,6 @@ fn arena_build_maintains_invariants() {
     assert_eq!(arena.root_count(), N, "arena lost or invented points");
 }
 
-/// End-to-end regression test for the same bug, reproducing the symptom directly: corrupted
-/// repulsive forces let attraction collapse the whole embedding onto a handful of coordinates. A
-/// healthy run spreads the points out, so most embedded positions are distinct.
 #[test]
 fn barnes_hut_does_not_collapse_embedding() {
     const N: usize = 500;
@@ -1198,8 +1087,6 @@ fn barnes_hut_does_not_collapse_embedding() {
         });
     let embedding = tsne.embedding();
 
-    // Count distinct positions, rounded to a hundredth. The collapse piled every point onto three
-    // coordinates, a healthy embedding keeps them apart.
     let (points, _) = embedding.as_chunks::<2>();
     let distinct: HashSet<(i64, i64)> = points
         .iter()
@@ -1217,16 +1104,12 @@ fn barnes_hut_does_not_collapse_embedding() {
     );
 }
 
-/// Round trip: run barnes_hut, extract affinities, inject them with initial_embedding
-/// into a second tSNE, and call barnes_hut again. The continuation stays closer
-/// to the seed than a random-init run, and cluster structure is preserved.
 #[test]
 fn affinities_round_trip_barnes_hut() {
     const N: usize = 200;
     let data = lcg_samples(N, D, 42);
     let samples: Vec<&[f32]> = data.chunks(D).collect();
 
-    // First run.
     let mut tsne1: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne1
         .perplexity(PERPLEXITY)
@@ -1235,7 +1118,6 @@ fn affinities_round_trip_barnes_hut() {
     let embedding1 = tsne1.embedding();
     let affinities = tsne1.affinities().expect("should have affinities");
 
-    // Second run: warm start with affinities.
     let mut tsne2: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne2
         .perplexity(PERPLEXITY)
@@ -1245,9 +1127,6 @@ fn affinities_round_trip_barnes_hut() {
     tsne2.barnes_hut(THETA, |a, b| euclidean(a, b));
     let embedding2 = tsne2.embedding();
 
-    // The continuation must start near the seed, not restart from random.
-    // Compare against a fresh random-init run: the warm-start embedding
-    // should be closer to the seed than a random run would be.
     let mut tsne_rand: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_rand
         .perplexity(PERPLEXITY)
@@ -1264,8 +1143,6 @@ fn affinities_round_trip_barnes_hut() {
         dist_rand,
     );
 
-    // Cluster structure should be preserved: relative ordering of nearby points
-    // should be similar.
     let data10 = &data[..D * 10];
     let dist1 = mean_point_distance(data10, &embedding1[..D * 10], D);
     let dist2 = mean_point_distance(data10, &embedding2[..D * 10], D);
@@ -1277,17 +1154,14 @@ fn affinities_round_trip_barnes_hut() {
     );
 }
 
-/// Equivalence: a second barnes_hut call reusing cached affinities produces
-/// the same embedding as a plain barnes_hut continuation within tolerance.
 #[test]
 fn affinities_equivalence_first_step() {
     const N: usize = 100;
-    const CAPTURE: usize = 1; // Compare after 1 epoch.
+    const CAPTURE: usize = 1;
 
     let data = lcg_samples(N, D, 99);
     let samples: Vec<&[f32]> = data.chunks(D).collect();
 
-    // Build affinities from a reference run.
     let mut tsne_ref: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_ref
         .perplexity(PERPLEXITY)
@@ -1296,7 +1170,6 @@ fn affinities_equivalence_first_step() {
     let affinities = tsne_ref.affinities().unwrap();
     let seed = tsne_ref.embedding();
 
-    // Path A: plain barnes_hut continuation from the seed.
     let mut tsne_a: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_a
         .perplexity(PERPLEXITY)
@@ -1305,7 +1178,6 @@ fn affinities_equivalence_first_step() {
     tsne_a.barnes_hut(THETA, |a, b| euclidean(a, b));
     let result_a = tsne_a.embedding();
 
-    // Path B: barnes_hut with cached affinities from the same seed.
     let mut tsne_b: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_b
         .perplexity(PERPLEXITY)
@@ -1315,8 +1187,6 @@ fn affinities_equivalence_first_step() {
     tsne_b.barnes_hut(THETA, |a, b| euclidean(a, b));
     let result_b = tsne_b.embedding();
 
-    // Two runs on the same thread pool may differ by parallel-reduction noise,
-    // so use a tolerance.
     let max_diff: f32 = result_a
         .iter()
         .zip(result_b.iter())
@@ -1334,7 +1204,6 @@ fn affinities_equivalence_first_step() {
     );
 }
 
-/// affinities() returns values summing to about 1 regardless of run length.
 #[test]
 fn affinities_pristine_independent_of_run_length() {
     const N: usize = 100;
@@ -1342,7 +1211,6 @@ fn affinities_pristine_independent_of_run_length() {
     let data = lcg_samples(N, D, 7);
     let samples: Vec<&[f32]> = data.chunks(D).collect();
 
-    // Short run: fewer epochs than stop_lying_epoch (250).
     let mut tsne_short: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_short
         .perplexity(PERPLEXITY)
@@ -1351,7 +1219,6 @@ fn affinities_pristine_independent_of_run_length() {
     let affinities_short = tsne_short.affinities().unwrap();
     let sum_short: f32 = affinities_short.values.iter().sum();
 
-    // Long run: more epochs than stop_lying_epoch.
     let mut tsne_long: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_long
         .perplexity(PERPLEXITY)
@@ -1360,7 +1227,6 @@ fn affinities_pristine_independent_of_run_length() {
     let affinities_long = tsne_long.affinities().unwrap();
     let sum_long: f32 = affinities_long.values.iter().sum();
 
-    // Both should sum to approximately 1 (pristine P).
     assert!(
         (sum_short - 1.0).abs() < 0.05,
         "short run affinities sum to {sum_short}, expected ~1",
@@ -1369,7 +1235,6 @@ fn affinities_pristine_independent_of_run_length() {
         (sum_long - 1.0).abs() < 0.05,
         "long run affinities sum to {sum_long}, expected ~1",
     );
-    // And they should be identical since the data and perplexity are the same.
     assert_eq!(
         affinities_short.rows, affinities_long.rows,
         "row structure differs between short and long runs",
@@ -1387,9 +1252,6 @@ fn affinities_pristine_independent_of_run_length() {
     }
 }
 
-/// Cached affinities are reused in barnes_hut_with_neighbors when custom
-/// neighbors match the cached neighbor indices. When they differ, the
-/// custom neighbors are used and affinities are regenerated.
 #[test]
 fn affinities_work_with_custom_neighbors() {
     const N: usize = 100;
@@ -1397,7 +1259,6 @@ fn affinities_work_with_custom_neighbors() {
     let data = lcg_samples(N, D, 42);
     let samples: Vec<&[f32]> = data.chunks(D).collect();
 
-    // Build affinities from a reference run.
     let mut tsne_ref: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_ref
         .perplexity(PERPLEXITY)
@@ -1406,7 +1267,6 @@ fn affinities_work_with_custom_neighbors() {
     let affinities = tsne_ref.affinities().unwrap();
     let seed = tsne_ref.embedding();
 
-    // Build different custom neighbors.
     let mut rng = rand::rng();
     let different_neighbors: Vec<Vec<Neighbor<f32>>> = samples
         .iter()
@@ -1429,7 +1289,6 @@ fn affinities_work_with_custom_neighbors() {
         })
         .collect();
 
-    // Path B: cached affinities + different custom neighbors.
     let mut tsne_b: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_b
         .perplexity(PERPLEXITY)
@@ -1439,7 +1298,6 @@ fn affinities_work_with_custom_neighbors() {
     tsne_b.barnes_hut_with_neighbors(THETA, &different_neighbors);
     let result_b = tsne_b.embedding();
 
-    // Path C: cached affinities + barnes_hut (no custom neighbors).
     let mut tsne_c: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_c
         .perplexity(PERPLEXITY)
@@ -1449,8 +1307,6 @@ fn affinities_work_with_custom_neighbors() {
     tsne_c.barnes_hut(THETA, |a, b| euclidean(a, b));
     let result_c = tsne_c.embedding();
 
-    // When neighbors differ, Path B uses custom neighbors and diverges
-    // from the cached path (Path C).
     let max_diff: f32 = result_b
         .iter()
         .zip(result_c.iter())
@@ -1470,7 +1326,6 @@ fn affinities_work_with_custom_neighbors() {
     );
 }
 
-/// Cached affinities path works with random seed when no initial_embedding is set.
 #[test]
 fn cached_affinities_random_seed() {
     const N: usize = 50;
@@ -1478,7 +1333,6 @@ fn cached_affinities_random_seed() {
     let data = lcg_samples(N, D, 7);
     let samples: Vec<&[f32]> = data.chunks(D).collect();
 
-    // Build affinities from a reference run.
     let mut tsne_ref: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_ref
         .perplexity(PERPLEXITY)
@@ -1486,7 +1340,6 @@ fn cached_affinities_random_seed() {
         .barnes_hut(THETA, |a, b| euclidean(a, b));
     let affinities = tsne_ref.affinities().unwrap();
 
-    // Cached path with random seed (no initial_embedding).
     let mut tsne: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne.perplexity(PERPLEXITY)
         .epochs(50)
@@ -1494,21 +1347,17 @@ fn cached_affinities_random_seed() {
     tsne.barnes_hut(THETA, |a, b| euclidean(a, b));
     let embedding = tsne.embedding();
 
-    // Basic sanity: embedding has correct shape and finite values.
     assert_eq!(embedding.len(), N * 2);
     assert!(
         embedding.iter().all(|v| v.is_finite()),
         "embedding contains non-finite values",
     );
-    // Values should not all be zero (random init should produce variation).
     assert!(
         embedding.iter().any(|v| *v != 0.0),
         "embedding is all zeros, random init may have failed",
     );
 }
 
-/// Mismatched dataset size causes cached affinities to be discarded and
-/// rebuilt via the VPTree path.
 #[test]
 fn cached_affinities_discarded_on_dataset_mismatch() {
     const N_SMALL: usize = 50;
@@ -1517,7 +1366,6 @@ fn cached_affinities_discarded_on_dataset_mismatch() {
     let data_small = lcg_samples(N_SMALL, D, 7);
     let samples_small: Vec<&[f32]> = data_small.chunks(D).collect();
 
-    // Build affinities from a small dataset.
     let mut tsne_small: tSNE<f32, &[f32]> = tSNE::new(&samples_small);
     tsne_small
         .perplexity(PERPLEXITY)
@@ -1525,7 +1373,6 @@ fn cached_affinities_discarded_on_dataset_mismatch() {
         .barnes_hut(THETA, |a, b| euclidean(a, b));
     let affinities = tsne_small.affinities().unwrap();
 
-    // Inject affinities from a different-sized dataset.
     let data_large = lcg_samples(N_LARGE, D, 7);
     let samples_large: Vec<&[f32]> = data_large.chunks(D).collect();
     let mut tsne_large: tSNE<f32, &[f32]> = tSNE::new(&samples_large);
@@ -1533,7 +1380,6 @@ fn cached_affinities_discarded_on_dataset_mismatch() {
         .perplexity(PERPLEXITY)
         .with_affinities(affinities);
 
-    // Should not panic, affinities are silently discarded and rebuilt.
     tsne_large.barnes_hut(THETA, |a, b| euclidean(a, b));
     let embedding = tsne_large.embedding();
 
@@ -1543,10 +1389,6 @@ fn cached_affinities_discarded_on_dataset_mismatch() {
         "embedding contains non-finite values",
     );
 }
-/// Changing perplexity after a fit must invalidate the cached affinities:
-/// the second run recomputes P with the new perplexity rather than reusing
-/// stale values. Both paths run in a single-thread pool so the Barnes-Hut
-/// reductions are deterministic and the embeddings are bit-comparable.
 #[test]
 fn cached_affinities_invalidated_on_perplexity_change() {
     const N: usize = 80;
@@ -1558,39 +1400,31 @@ fn cached_affinities_invalidated_on_perplexity_change() {
     let n_neighbors = (3.0 * new_perplexity) as usize;
     let neighbors = brute_force_neighbors(&samples, n_neighbors);
 
-    // Seed from a preliminary run.
     let mut tsne_seed: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_seed.perplexity(PERPLEXITY).epochs(20);
     tsne_seed.barnes_hut(THETA, |a, b| euclidean(a, b));
     let seed = tsne_seed.embedding();
 
-    // Build reference affinities with new_perplexity.
     let mut tsne_ref: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_ref.perplexity(new_perplexity);
     tsne_ref.barnes_hut_with_neighbors(THETA, &neighbors);
     let affinities = tsne_ref.affinities().unwrap();
 
-    // Single-thread pool for deterministic Barnes-Hut reductions.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
         .unwrap();
     let (result_a, result_b) = pool.install(|| {
-        // Path A: inject affinities, change perplexity, run.
-        // The cache should be invalidated because perplexity changed.
         let mut tsne_a: tSNE<f32, &[f32]> = tSNE::new(&samples);
         tsne_a
             .perplexity(new_perplexity)
             .with_affinities(affinities.clone())
             .epochs(50)
             .initial_embedding(seed.clone());
-        // Change perplexity AFTER caching.
         tsne_a.perplexity(PERPLEXITY);
         tsne_a.barnes_hut_with_neighbors(THETA, &neighbors);
         let result_a = tsne_a.embedding();
 
-        // Path B: inject affinities, same perplexity, run.
-        // Cache should be reused.
         let mut tsne_b: tSNE<f32, &[f32]> = tSNE::new(&samples);
         tsne_b
             .perplexity(new_perplexity)
@@ -1603,9 +1437,6 @@ fn cached_affinities_invalidated_on_perplexity_change() {
         (result_a, result_b)
     });
 
-    // Path A recomputes P (cache invalidated by perplexity change),
-    // Path B reuses cached P. Different P distributions produce
-    // different embeddings, so they must NOT match.
     let any_diff = result_a
         .iter()
         .zip(result_b.iter())
@@ -1615,11 +1446,6 @@ fn cached_affinities_invalidated_on_perplexity_change() {
         "embeddings are identical: perplexity change did not invalidate cache",
     );
 }
-/// Running barnes_hut twice on the same instance (second run hits the
-/// cached-affinities path) must produce the same result as running on a fresh
-/// instance with injected affinities. If `stop_lying_fired` is not reset before
-/// the second run, `stop_lying` never fires and the exaggeration is never
-/// removed, producing a different embedding.
 #[test]
 fn cached_affinities_reset_stop_lying_flag() {
     const N: usize = 80;
@@ -1632,26 +1458,21 @@ fn cached_affinities_reset_stop_lying_flag() {
     let n_neighbors = (3.0 * PERPLEXITY) as usize;
     let neighbors = brute_force_neighbors(&samples, n_neighbors);
 
-    // Reference run to build affinities.
     let mut tsne_ref: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_ref.perplexity(PERPLEXITY);
     tsne_ref.barnes_hut_with_neighbors(THETA, &neighbors);
     let affinities = tsne_ref.affinities().unwrap();
 
-    // Seed from a preliminary run.
     let mut tsne_seed: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne_seed.perplexity(PERPLEXITY).epochs(20);
     tsne_seed.barnes_hut(THETA, |a, b| euclidean(a, b));
     let seed = tsne_seed.embedding();
 
-    // Single-thread pool for deterministic reductions.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
         .unwrap();
     let (result_a, result_b) = pool.install(|| {
-        // Path A: fresh instance with injected affinities.
-        // stop_lying_fired starts false; stop_lying fires at SL_EPOCH.
         let mut tsne_a: tSNE<f32, &[f32]> = tSNE::new(&samples);
         tsne_a
             .perplexity(PERPLEXITY)
@@ -1662,9 +1483,6 @@ fn cached_affinities_reset_stop_lying_flag() {
         tsne_a.barnes_hut_with_neighbors(THETA, &neighbors);
         let result_a = tsne_a.embedding();
 
-        // Path B: run twice on the same instance.
-        // First run sets stop_lying_fired = true.
-        // Second run should reset it; if not, stop_lying never fires.
         let mut tsne_b: tSNE<f32, &[f32]> = tSNE::new(&samples);
         tsne_b
             .perplexity(PERPLEXITY)
@@ -1689,22 +1507,17 @@ fn with_affinities_adopts_perplexity_from_affinities() {
     let data: Vec<f32> = (0..800).map(|i| i as f32).collect();
     let samples: Vec<&[f32]> = data.chunks(4).collect();
 
-    // Build affinities at perplexity 30.
     let mut tsne: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne.perplexity(30.0).epochs(20);
     tsne.barnes_hut(THETA, |a, b| euclidean(a, b));
     let affinities = tsne.affinities().unwrap();
 
-    // Inject into an instance with a different perplexity.
-    // with_affinities should adopt the perplexity from the affinities.
     let mut tsne2: tSNE<f32, &[f32]> = tSNE::new(&samples);
     tsne2.perplexity(5.0);
     tsne2.with_affinities(affinities);
     assert_eq!(tsne2.perplexity, 30.0);
 }
 
-/// The FIt-SNE (interpolation) path reports a finite, non-negative KL divergence,
-/// the same contract the exact and Barnes-Hut paths satisfy.
 #[test]
 fn kl_divergence_after_fit_sne_is_finite_and_nonnegative() {
     const N: usize = 200;
@@ -1720,10 +1533,6 @@ fn kl_divergence_after_fit_sne_is_finite_and_nonnegative() {
     assert!(kl.is_finite() && kl >= 0.0, "kl divergence was {kl}");
 }
 
-/// End-to-end quality: the FIt-SNE path must separate two trivially separable
-/// clusters, the same regression the Barnes-Hut path is held to. A correct t-SNE
-/// is invariant to uniform input rescaling, so the clusters separate at large
-/// input scale just as at small.
 #[test]
 fn fit_sne_separates_clusters() {
     const N_PER_CLUSTER: usize = 250;
@@ -1754,8 +1563,6 @@ fn fit_sne_separates_clusters() {
         .fit_sne(|a, b| euclidean(a, b));
     let embedding = tsne.embedding();
 
-    // For every point, the nearest embedded neighbor must belong to the same
-    // cluster for at least 95% of the points.
     let n = 2 * N_PER_CLUSTER;
     let mut same_cluster = 0;
     for i in 0..n {
@@ -1783,8 +1590,6 @@ fn fit_sne_separates_clusters() {
     );
 }
 
-/// The FIt-SNE path must not collapse the embedding onto a handful of points; a
-/// healthy run spreads them out.
 #[test]
 fn fit_sne_does_not_collapse_embedding() {
     const N: usize = 400;
@@ -1819,9 +1624,6 @@ fn fit_sne_does_not_collapse_embedding() {
     );
 }
 
-/// `fit_sne_with_neighbors` reproduces the `fit_sne` embedding when fed the very
-/// neighbors the tree would find. Reductions are not bit-reproducible across thread
-/// schedules, so the two paths are compared on a single-thread pool.
 #[test]
 fn fit_sne_with_neighbors_matches_vptree_path() {
     const N: usize = 120;
@@ -1861,7 +1663,6 @@ fn fit_sne_with_neighbors_matches_vptree_path() {
     assert_eq!(candidate, reference);
 }
 
-/// Ragged neighbor rows must be rejected by the FIt-SNE entry point too.
 #[test]
 #[should_panic(expected = "same length")]
 fn fit_sne_with_neighbors_rejects_ragged_rows() {
@@ -1881,7 +1682,6 @@ fn fit_sne_with_neighbors_rejects_ragged_rows() {
         .fit_sne_with_neighbors(&neighbors);
 }
 
-/// An out-of-range neighbor index must be rejected up front by the FIt-SNE path.
 #[test]
 #[should_panic(expected = "out of range")]
 fn fit_sne_with_neighbors_rejects_out_of_range_index() {
@@ -1901,8 +1701,6 @@ fn fit_sne_with_neighbors_rejects_out_of_range_index() {
         .fit_sne_with_neighbors(&neighbors);
 }
 
-/// Smoke test for the 4D Barnes-Hut path: the embedding stays finite and correctly sized
-/// after a short fit.
 #[test]
 fn barnes_hut_runs_in_four_dimensions() {
     const N: usize = 200;
@@ -1919,8 +1717,6 @@ fn barnes_hut_runs_in_four_dimensions() {
     assert!(embedding.iter().all(|v| v.is_finite()));
 }
 
-/// Smoke test for the 3D Barnes-Hut path: the embedding stays finite and correctly sized
-/// after a short fit.
 #[test]
 fn barnes_hut_runs_in_three_dimensions() {
     const N: usize = 200;
@@ -1937,8 +1733,6 @@ fn barnes_hut_runs_in_three_dimensions() {
     assert!(embedding.iter().all(|v| v.is_finite()));
 }
 
-/// Smoke test for the 5D Barnes-Hut path: the embedding stays finite and correctly sized
-/// after a short fit.
 #[test]
 fn barnes_hut_runs_in_five_dimensions() {
     const N: usize = 200;
@@ -1955,8 +1749,6 @@ fn barnes_hut_runs_in_five_dimensions() {
     assert!(embedding.iter().all(|v| v.is_finite()));
 }
 
-/// Smoke test for the 6D Barnes-Hut path: the embedding stays finite and correctly sized
-/// after a short fit.
 #[test]
 fn barnes_hut_runs_in_six_dimensions() {
     const N: usize = 200;
@@ -1973,8 +1765,6 @@ fn barnes_hut_runs_in_six_dimensions() {
     assert!(embedding.iter().all(|v| v.is_finite()));
 }
 
-/// Smoke test for the 7D Barnes-Hut path: the embedding stays finite and correctly sized
-/// after a short fit.
 #[test]
 fn barnes_hut_runs_in_seven_dimensions() {
     const N: usize = 200;
@@ -1991,9 +1781,8 @@ fn barnes_hut_runs_in_seven_dimensions() {
     assert!(embedding.iter().all(|v| v.is_finite()));
 }
 
-/// Build a two-block CSR affinity graph: two cliques of `half` nodes joined by a
-/// single weak edge between node 0 and node `half`. The first nontrivial
-/// eigenvector must separate the two blocks by sign.
+/// Builds a CSR affinity graph of two cliques of `half` nodes joined by a single
+/// weak edge between node 0 and node `half`.
 fn two_block_affinities(half: usize) -> SparseAffinities<f32> {
     let n = half * 2;
     let mut rows: Vec<usize> = Vec::with_capacity(n + 1);
@@ -2003,7 +1792,6 @@ fn two_block_affinities(half: usize) -> SparseAffinities<f32> {
     rows.push(0);
     for i in 0..n {
         if i == 0 {
-            // Clique edges plus the weak bridge.
             for j in 1..half {
                 columns.push(j as u32);
                 values.push(1.0);
@@ -2011,7 +1799,6 @@ fn two_block_affinities(half: usize) -> SparseAffinities<f32> {
             columns.push(half as u32);
             values.push(0.01);
         } else if i == half {
-            // Weak bridge back to node 0 plus clique edges.
             columns.push(0);
             values.push(0.01);
             for j in (half + 1)..n {
@@ -2019,7 +1806,6 @@ fn two_block_affinities(half: usize) -> SparseAffinities<f32> {
                 values.push(1.0);
             }
         } else if i < half {
-            // Clique edges (skip self and node 0 which is already done).
             for j in 0..half {
                 if j != i {
                     columns.push(j as u32);
@@ -2027,7 +1813,6 @@ fn two_block_affinities(half: usize) -> SparseAffinities<f32> {
                 }
             }
         } else {
-            // Second clique (skip self and node half which is already done).
             for j in half..n {
                 if j != i {
                     columns.push(j as u32);
@@ -2145,7 +1930,7 @@ fn spectral_init_scale_matches_random_init() {
     );
 }
 
-/// SparseAffinities with some isolated nodes (degree 0) to exercise the floor path.
+/// Affinity graph with some isolated nodes.
 fn affinities_with_isolated_nodes() -> SparseAffinities<f32> {
     let n = 6;
     let mut rows = vec![0usize; n + 1];
@@ -2234,16 +2019,10 @@ fn spectral_init_via_builder_separates_blocks() {
     let data: Vec<f32> = vec![0.0; n];
     let samples: Vec<&[f32]> = data.chunks(1).collect();
 
-    // Use the builder method instead of manual spectral_embedding + initial_embedding.
     let mut tsne: tSNE<f32, &[f32], 2> = tSNE::new(&samples);
     tsne.with_affinities(affinities).spectral_init();
-    // Trigger finalize_p_and_seed without gradient epochs, so the embedding is
-    // exactly the spectral seed. The auto learning rate dwarfs the 1e-4 seed
-    // scale, so a single epoch moves points orders of magnitude and any sign
-    // based check would then test the gradient dynamics instead of the seeding.
     tsne.epochs(0).barnes_hut(0.5, |_, _| 0.0);
     let embedding = tsne.embedding();
-    // Check the first column (column 0) for block separation.
     let col0: Vec<f32> = embedding.iter().step_by(2).cloned().collect();
     let first_half_positive = col0[..HALF].iter().filter(|&&v| v > 0.0).count();
     let first_half_negative = col0[..HALF].iter().filter(|&&v| v < 0.0).count();
@@ -2266,7 +2045,6 @@ fn explicit_initial_embedding_overrides_spectral_init() {
     let data: Vec<f32> = vec![0.0; n];
     let samples: Vec<&[f32]> = data.chunks(1).collect();
 
-    // Set both spectral_init flag and explicit embedding; explicit wins.
     let mut tsne: tSNE<f32, &[f32], 2> = tSNE::new(&samples);
     let explicit: Vec<f32> = (0..n * 2).map(|i| i as f32 * 0.001).collect();
     tsne.with_affinities(affinities)
@@ -2275,7 +2053,6 @@ fn explicit_initial_embedding_overrides_spectral_init() {
     tsne.epochs(0).barnes_hut(0.5, |_, _| 0.0);
     let embedding = tsne.embedding();
 
-    // The embedding should match the explicit seed (epochs=0 means no updates).
     assert_eq!(embedding, explicit);
 }
 
@@ -2289,7 +2066,6 @@ fn spectral_init_with_custom_params_separates_blocks() {
 
     let mut tsne: tSNE<f32, &[f32], 1> = tSNE::new(&samples);
     tsne.with_affinities(affinities);
-    // A cheaper budget than the defaults must still resolve this easy spectrum.
     let params = SpectralParams::new().rounds(3).degree(10);
     let seed = tsne.spectral_embedding_with(params);
 
@@ -2302,9 +2078,7 @@ fn spectral_init_with_custom_params_separates_blocks() {
         "custom-parameter spectral init did not separate blocks"
     );
 
-    // Custom parameters must be as deterministic as the defaults.
     assert_eq!(seed, tsne.spectral_embedding_with(params));
-    // And produce a different solve than the defaults.
     assert_ne!(seed, tsne.spectral_embedding());
 }
 
@@ -2344,8 +2118,6 @@ fn spectral_init_with_flows_through_builder() {
     tsne.epochs(0).barnes_hut(0.5, |_, _| 0.0);
     let embedding = tsne.embedding();
 
-    // The custom seed scale must reach the seeding, proving the parameters flowed
-    // through the builder into finalize_p_and_seed.
     let col0: Vec<f32> = embedding.iter().step_by(2).cloned().collect();
     let mean: f32 = col0.iter().sum::<f32>() / n as f32;
     let variance: f32 = col0.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / n as f32;
@@ -2374,14 +2146,12 @@ fn spectral_params_reject_nonpositive_seed_std() {
     let _ = SpectralParams::new().seed_std(0.0);
 }
 
-/// Property tests of the spectral embedding contract on arbitrary graphs.
 mod spectral_properties {
     use proptest::prelude::*;
 
     use super::super::tsne::spectral::{SpectralParams, spectral_embedding};
 
-    /// Dispatches a runtime dimensionality from the proptest generator to the
-    /// const generic solver entry point.
+    /// Runs the spectral embedding for a runtime dimensionality.
     fn run_embedding(
         rows: &[usize],
         columns: &[u32],
@@ -2398,9 +2168,8 @@ mod spectral_properties {
         }
     }
 
-    /// Builds a symmetric CSR affinity graph from an arbitrary edge list,
-    /// accumulating duplicate pairs and dropping self loops. Nodes untouched by any
-    /// edge remain isolated, which is a legal (and interesting) input.
+    /// Builds a symmetric CSR affinity graph from an edge list, accumulating
+    /// duplicate pairs and dropping self loops.
     fn symmetric_csr(n: usize, edges: &[(usize, usize, f32)]) -> (Vec<usize>, Vec<u32>, Vec<f32>) {
         let mut weights = vec![0.0f32; n * n];
         for &(a, b, weight) in edges {
@@ -2450,9 +2219,6 @@ mod spectral_properties {
     }
 
     proptest::proptest! {
-        /// On any symmetric affinity graph the embedding has the right shape, is
-        /// finite, has zero-mean columns scaled to the target std (or exactly
-        /// degenerate ones), and is bit-for-bit deterministic.
         #[test]
         fn embedding_contract_holds_on_arbitrary_graphs(
             (n, edges, d_out) in (1usize..=40).prop_flat_map(|n| {
@@ -2473,15 +2239,10 @@ mod spectral_properties {
             for d in 0..d_out {
                 let column: Vec<f32> = (0..n).map(|i| embedding[i * d_out + d]).collect();
                 let mean = column.iter().sum::<f32>() / n as f32;
-                // The bound assumes this generator's weight range (0.01 to 10),
-                // which caps the degree ratios that amplify the rescaled centering
-                // residue. Re-derive it before widening the weights.
                 prop_assert!(mean.abs() < 5e-6, "column {d} mean {mean} is not ~0");
                 let std = (column.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>()
                     / n as f32)
                     .sqrt();
-                // Degenerate columns keep their pre-scale std, at most 1e-30 by the
-                // scaling guard, so the branch cutoff can sit far below the target.
                 prop_assert!(
                     std < 1e-25 || (std - 1e-4).abs() < 2e-6,
                     "column {d} std {std} is neither ~1e-4 nor degenerate"
@@ -2492,9 +2253,6 @@ mod spectral_properties {
             prop_assert_eq!(embedding, again);
         }
 
-        /// Two disconnected cliques of arbitrary sizes and weights must be strictly
-        /// separated by sign in the first embedding column, since the component
-        /// contrast vector is an exact eigenvector of the graph.
         #[test]
         fn embedding_separates_disconnected_cliques(
             size_a in 3usize..=20,
@@ -2517,8 +2275,6 @@ mod spectral_properties {
             );
         }
 
-        /// The output contract must hold for every valid parameter combination, and
-        /// the column scale must follow the requested seed_std.
         #[test]
         fn embedding_contract_holds_for_any_params(
             rounds in 1usize..=6,
@@ -2552,4 +2308,34 @@ mod spectral_properties {
             prop_assert_eq!(embedding, again);
         }
     }
+}
+
+#[test]
+fn approximate_kl_divergence_matches_direct_sum() {
+    let y = [0.0f64, 0.0, 1.0, 0.0, 0.0, 2.0];
+    let p_rows = [0usize, 2, 4, 6];
+    let p_columns = [1u32, 2, 0, 2, 0, 1];
+    let p_values = [0.05f64, 0.15, 0.05, 0.3, 0.15, 0.3];
+
+    let sq_distance =
+        |i: usize, j: usize| (y[2 * i] - y[2 * j]).powi(2) + (y[2 * i + 1] - y[2 * j + 1]).powi(2);
+    let z: f64 = (0..3)
+        .flat_map(|i| (0..3).filter(move |&j| j != i).map(move |j| (i, j)))
+        .map(|(i, j)| (1.0 + sq_distance(i, j)).recip())
+        .sum();
+    let expected: f64 = (0..3)
+        .flat_map(|i| (p_rows[i]..p_rows[i + 1]).map(move |entry| (i, entry)))
+        .map(|(i, entry)| {
+            let q = (1.0 + sq_distance(i, p_columns[entry] as usize)).recip() / z;
+
+            p_values[entry] * (p_values[entry] / q).ln()
+        })
+        .sum();
+
+    let kl =
+        tsne::evaluate_error_approximately::<f64, 2>(&p_rows, &p_columns, &p_values, &y, 3, 1e-3);
+    assert!(
+        (kl - expected).abs() < 1e-9,
+        "got {kl}, expected {expected}"
+    );
 }

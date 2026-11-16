@@ -9,9 +9,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # The property tests default to 256 cases each, sized for fast local release
-  # runs. Debug builds on the small CI runners need a lower budget, especially
-  # under tarpaulin instrumentation in the coverage job.
   PROPTEST_CASES: 32
 
 jobs:
@@ -19,13 +16,11 @@ jobs:
     name: Format, clippy and tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # The plotters `ttf` feature used by the examples links system fontconfig
-      # through font-kit.
       - name: Install fontconfig headers
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
       - name: Check formatting
@@ -45,7 +40,7 @@ jobs:
     name: Wasm targets
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown,wasm32-wasip1
@@ -64,7 +59,7 @@ jobs:
     name: no_std and sequential barnes-hut-tree
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: thumbv7em-none-eabi
@@ -81,7 +76,7 @@ jobs:
     name: Security audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-audit
@@ -95,15 +90,13 @@ jobs:
     name: Coverage
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-tarpaulin
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-tarpaulin
-      # The plotters `ttf` feature used by the examples links system fontconfig
-      # through font-kit.
       - name: Install fontconfig headers
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
       - name: Download iris dataset

@@ -1,8 +1,5 @@
-//! Benchmarks the t-SNE optimization loop (gradient descent and force
-//! computation), excluding the nearest neighbor index: the Barnes-Hut path runs
-//! from neighbors precomputed outside the timed section. Both `f32` and `f64`
-//! are measured, each at zero epochs (setup only) and at `EPOCHS`, so the
-//! per-epoch loop cost is the difference.
+//! Benchmarks the exact, Barnes-Hut, and FIt-SNE fits with `f32` and `f64`, at zero
+//! epochs and at `EPOCHS`.
 mod common;
 
 use std::hint::black_box;

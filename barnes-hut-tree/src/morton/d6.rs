@@ -1,24 +1,11 @@
-//! 6D Morton codec: 21 bits per axis.
-//!
-//! Uses a lookup table for the bit spreader since the final gap of 5 (six positions apart) does
-//! not decompose as powers of two, which breaks the standard binary-doubling shift-and-mask
-//! algorithm used for D in {2, 3, 4}.
-//!
-//! The 21 bits are split into four 5-bit chunks (20 bits) plus one remaining bit. Each chunk
-//! spreads via a small lookup table and the results concatenate at 30-bit offsets. The final
-//! interleaved code uses 126 bits (21 * 6), fitting in `u128`.
+//! 6D Morton codec, 21 bits per axis.
 
 use super::{Dim, Morton};
 
-/// Spreads the low 21 bits of `x` so each lands six positions apart (five gaps), the 6D Morton
-/// building block.
-///
-/// The low 20 bits are split into four 5-bit chunks. Each chunk spreads via a lookup table
-/// and the four results concatenate at 30-bit offsets. Bit 20 is placed directly at position
-/// 120.
+/// Spreads the low 21 bits of `x` six positions apart.
 #[inline]
 const fn part_1by5(x: u128) -> u128 {
-    // Spread table for a single 5-bit chunk: bit i at position 6*i.
+    // `SPREAD[c]` holds bit `i` of the 5-bit chunk `c` at position `6 * i`.
     const SPREAD: [u128; 32] = [
         0x0000_0000_0000_0000,
         0x0000_0000_0000_0001,
@@ -67,7 +54,7 @@ const fn part_1by5(x: u128) -> u128 {
         | ((x >> 20) & 1) << 120
 }
 
-/// Inverse of [`part_1by5`]: gathers every sixth bit back into the low 21 bits.
+/// Gathers every sixth bit of `code` into the low 21 bits.
 #[inline]
 const fn compact_1by5(code: u128) -> u128 {
     (code & 1)

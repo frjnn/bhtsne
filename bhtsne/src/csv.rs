@@ -1,6 +1,5 @@
 use std::{
     error::Error,
-    fs::File,
     iter::Sum,
     ops::{AddAssign, DivAssign, MulAssign, SubAssign},
 };
@@ -23,38 +22,27 @@ where
     ///
     /// # Arguments
     ///
-    /// * `file_path` - path of the file to write the embedding to.
+    /// * `path` - path of the file to write the embedding to.
     ///
     /// # Errors
     ///
-    /// Returns an error is something goes wrong during the I/O operations.
+    /// Returns an error if something goes wrong during the I/O operations.
     pub fn write_csv(&mut self, path: &str) -> Result<&mut Self, Box<dyn Error>>
     where
         T: Float + ToString,
     {
         let mut writer = csv::Writer::from_path(path)?;
 
-        // String-ify the embedding.
-        let to_write = self
-            .y
-            .iter()
-            .map(|&el| el.to_string())
-            .collect::<Vec<String>>();
-
-        // Write headers.
         match D {
             2 => writer.write_record(["x", "y"])?,
             3 => writer.write_record(["x", "y", "z"])?,
-            _ => (), // Write no headers for embedding dimensions greater that 3.
+            _ => (),
         }
-        // Write records.
-        for record in to_write.chunks(D) {
-            writer.write_record(record)?
+        for sample in self.y.chunks(D) {
+            writer.write_record(sample.iter().map(ToString::to_string))?;
         }
-        // Final flush.
         writer.flush()?;
 
-        // Everything went smooth.
         Ok(self)
     }
 }
@@ -63,9 +51,9 @@ where
 ///
 /// # Arguments
 ///
-/// * `file_path` - path of the file to load the data from.
+/// * `path` - path of the file to load the data from.
 ///
-/// * `has_headers` - whether the file has headers or not. if set to `true` the function will
+/// * `has_headers` - whether the file has headers or not. If set to `true` the function will
 ///   not parse the first line of the csv file.
 ///
 /// * `skip` - an optional slice that specifies a subset of the file columns that must not be
@@ -76,7 +64,7 @@ where
 ///
 /// # Errors
 ///
-/// Returns an error is something goes wrong during the I/O operations.
+/// Returns an error if something goes wrong during the I/O operations.
 pub fn load_csv<T, F>(
     path: &str,
     has_headers: bool,
@@ -86,32 +74,21 @@ pub fn load_csv<T, F>(
 where
     F: Fn(String) -> T,
 {
-    let mut data: Vec<T> = Vec::new();
-
-    let file = File::open(path)?;
-
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(has_headers)
-        .from_reader(file);
+        .from_path(path)?;
+    let skip = skip.unwrap_or_default();
+    let mut data = Vec::new();
 
-    match skip {
-        Some(range) => {
-            for result in reader.records() {
-                let record = result?;
-
-                (0..record.len())
-                    .filter(|column| !range.contains(column))
-                    .for_each(|field| data.push(f(record.get(field).unwrap().to_string())));
-            }
-        }
-        None => {
-            for result in reader.records() {
-                let record = result?;
-
-                (0..record.len())
-                    .for_each(|field| data.push(f(record.get(field).unwrap().to_string())));
-            }
-        }
+    for record in reader.records() {
+        let record = record?;
+        data.extend(
+            record
+                .iter()
+                .enumerate()
+                .filter(|(column, _)| !skip.contains(column))
+                .map(|(_, field)| f(field.to_string())),
+        );
     }
 
     Ok(data)

@@ -1,12 +1,8 @@
-//! Morton (Z-order) linear tree in a contiguous arena, the Barnes-Hut tree the optimization loop
-//! summarizes repulsive forces over.
+//! Morton (Z-order) linear Barnes-Hut tree stored in a contiguous arena.
 //!
-//! Every cell lives in one [`Vec<Node>`]. The build quantizes the embedding into per-axis integer
-//! coordinates, interleaves them into Morton codes, sorts a `(code, index)` permutation, and walks
-//! the sorted codes breadth first to emit nodes whose children occupy a contiguous arena range
-//! reached through `first_child`. A cell stores only the summary the traversal reads (center of
-//! mass, mass, level), never raw coordinates. Morton quantization is total, so every point maps
-//! to exactly one cell, which the build asserts (leaf counts sum to `n`).
+//! The build quantizes the points into per-axis integer coordinates, interleaves them into
+//! Morton codes, sorts a `(code, index)` permutation, and walks the sorted codes breadth first,
+//! emitting nodes whose children occupy a contiguous range of the arena.
 
 use core::{array, ops::AddAssign};
 
@@ -22,60 +18,51 @@ use crate::{
     morton::{Dim, Morton, MortonWord, quantize},
 };
 
-/// Minimum sample count before parallel rayon iterations use `with_min_len` to avoid
-/// overhead on small workloads.
+/// Minimum number of items per rayon job.
 #[cfg(feature = "parallel")]
 const ARENA_MIN_CHUNK: usize = 4096;
 
-/// `first_child` value marking a leaf, a node with no children in the arena.
+/// `first_child` of a leaf.
 const SENTINEL: u32 = u32::MAX;
 
-/// Slack fraction.
+/// Relative tolerance of [`check_coms_within_cells`].
 const SLACK_FRACTION: f64 = 0.03;
 
-/// One cell of the arena. The Barnes-Hut traversal reads `center_of_mass`, `mass`, and `level`
-/// (which sizes the cell through the per-tree half-width table), and follows `first_child` for the
-/// `child_count` children stored contiguously. A leaf is marked by `first_child == SENTINEL`.
-/// Children are the non-empty orthants of a cell, stored back to back rather than as fixed `2^D`
-/// slots, which keeps the arena lean and the traversal off dead cells. `child_count` is at most
-/// `2^D`.
+/// A cell of the tree. Its children are its non-empty orthants, stored contiguously.
 #[derive(Debug)]
 struct Node<T, const D: usize> {
-    /// Mass-weighted center of mass of the points the cell contains.
+    /// Center of mass of the points in the cell.
     center_of_mass: [T; D],
-    /// Summed mass of the points the cell contains. Equals `T::from(count)` under
-    /// `rebuild_uniform`, the sum of caller-supplied per-point masses under `rebuild`.
+    /// Total mass of the points in the cell.
     mass: T,
-    /// Number of points the cell contains, guarded by the point-conservation invariant.
+    /// Number of points in the cell.
     count: u32,
     /// Arena index of the first child, or [`SENTINEL`] for a leaf.
     first_child: u32,
     /// Number of contiguous children starting at `first_child`.
     child_count: u8,
-    /// Tree level, indexing the per-tree squared half-width table.
+    /// Tree level, indexing `BarnesHutTree::level_half_width_sq`.
     level: u8,
 }
 
-/// A Morton linear tree over the embedding, in one arena, for `D` in `{2, 3, 4, 5, 6, 7}`.
-/// `W` is the Morton code word type: `u64` for `D <= 4` and `u128` for `D >= 5`.
+/// A Morton linear Barnes-Hut tree over `D`-dimensional points, for `D` from 2 to 7.
+///
+/// `W` is the Morton code word, `u64` for `D <= 4` and `u128` otherwise.
 #[derive(Debug)]
 pub struct BarnesHutTree<T, W, const D: usize>
 where
     W: MortonWord,
 {
     nodes: Vec<Node<T, D>>,
-    /// Build scratch: each emitted node's half-open window in `sorted`. Retained with `nodes` so a
-    /// rebuild reuses the allocation rather than reallocating it every epoch.
+    /// Half-open window of each node in `sorted`.
     ranges: Vec<(u32, u32)>,
-    /// The `(Morton code, point index)` permutation, retained across rebuilds to reuse its allocation.
+    /// `(Morton code, point index)` pairs in Z-order.
     sorted: Vec<(W, u32)>,
-    /// Squared maximum half-width of a cell at each level, indexed by `Node::level`. The theta
-    /// acceptance test compares this against `theta^2 * dist`, the squared form of the reference
-    /// `max_half_width / sqrt(dist) < theta`, avoiding a square root per visit.
+    /// Squared maximum half-width of a cell at each level.
     level_half_width_sq: Vec<T>,
 }
 
-/// Per-axis bounding box of the embedding.
+/// Returns the per-axis minimum and maximum of the points.
 fn bounding_box<T, const D: usize>(y_chunks: &[[T; D]]) -> ([T; D], [T; D])
 where
     T: FloatCore + Send + Sync,
@@ -116,8 +103,7 @@ where
     T: FloatCore + Send + Sync + AddAssign,
     W: MortonWord,
 {
-    /// Creates an empty arena. The epoch loop holds one of these and rebuilds it each epoch so the
-    /// buffers persist and are reused.
+    /// Creates an empty tree.
     pub fn empty() -> Self {
         Self {
             nodes: Vec::new(),
@@ -127,15 +113,15 @@ where
         }
     }
 
-    /// Returns the number of points the arena holds (the root node's mass).
-    /// Zero when the arena is empty.
+    /// Returns the number of points in the tree.
     pub fn root_count(&self) -> usize {
         self.nodes.first().map_or(0, |node| node.count as usize)
     }
 
-    /// Builds a fresh arena over `points`, a flat `masses.len() * D` buffer, weighted by
-    /// `masses`. Every mass must be strictly positive: a cell of zero total mass has no
-    /// well-defined center of mass.
+    /// Builds a tree over `points`, a flat buffer of `masses.len()` points of `D` components
+    /// each, weighted by `masses`.
+    ///
+    /// Every mass must be strictly positive.
     ///
     /// # Panics
     ///
@@ -150,8 +136,8 @@ where
         tree
     }
 
-    /// Builds a fresh arena over `points` with unit mass per point. Internal cell mass then
-    /// equals `T::from(count)`, matching t-SNE's count-weighted arena.
+    /// Builds a tree over `points`, a flat buffer of `D`-component points, with unit mass per
+    /// point.
     ///
     /// # Panics
     ///
@@ -166,8 +152,9 @@ where
         tree
     }
 
-    /// Rebuilds over `points` weighted by `masses`, in place, reusing the retained buffers.
-    /// See [`BarnesHutTree::new`] for the mass contract.
+    /// Rebuilds the tree in place over `points` weighted by `masses`, reusing its buffers.
+    ///
+    /// Every mass must be strictly positive.
     ///
     /// # Panics
     ///
@@ -184,8 +171,7 @@ where
         self.rebuild_impl(points, masses.len(), |index| masses[index]);
     }
 
-    /// Rebuilds over `points` with unit mass per point, in place, reusing the retained
-    /// buffers.
+    /// Rebuilds the tree in place over `points` with unit mass per point, reusing its buffers.
     ///
     /// # Panics
     ///
@@ -202,8 +188,7 @@ where
         self.rebuild_impl(points, points.len() / D, |_| T::one());
     }
 
-    /// Shared rebuild body. `mass_of` returns the mass of point `index`, the only difference
-    /// between the mass-weighted and uniform entry points.
+    /// Rebuilds the tree over `n_samples` points, with `mass_of` returning the mass of each.
     fn rebuild_impl<F>(&mut self, points: &[T], n_samples: usize, mass_of: F)
     where
         Dim<D>: Morton<D, Word = W>,
@@ -222,7 +207,6 @@ where
 
         let (y_chunks, _) = points.as_chunks::<D>();
 
-        // 1. Bounding box and the derived quantization scale.
         let (min, max) = bounding_box::<T, D>(y_chunks);
         let extent: [T; D] = array::from_fn(|axis| max[axis] - min[axis]);
         let scale = T::from(1u64 << bits).unwrap();
@@ -235,8 +219,7 @@ where
             }
         });
 
-        // The squared half-width per level for the theta test: cell full width per axis at level L
-        // is extent / 2^L, so the maximum half-width is max(extent) / 2^(L+1).
+        // A cell at level `l` has a half-width of `max_extent / 2^(l + 1)`.
         let max_extent = extent.iter().copied().fold(T::zero(), T::max);
         self.level_half_width_sq.clear();
         for level in 0..=bits {
@@ -244,8 +227,6 @@ where
             self.level_half_width_sq.push(half_width * half_width);
         }
 
-        // 2-4. Quantize, encode, and sort a (code, index) permutation into Z-order. `sorted` is
-        // refilled from the cleared buffer, reusing its capacity across epochs.
         let encode_at = |i: usize| {
             let point = &y_chunks[i];
             let code = <Dim<D> as Morton<D>>::encode(quantize::<T, D>(
@@ -274,10 +255,7 @@ where
         let nodes = &mut self.nodes;
         let ranges = &mut self.ranges;
 
-        // 5. Breadth-first emission: each node's children (the non-empty orthant groups at its
-        // tightest enclosing level) occupy a contiguous arena range, and `ranges` carries each
-        // node's window in `sorted`. Internal nodes always have at least two children, so an
-        // arena over `n` points holds at most `2n - 1` nodes.
+        // A tree over `n` points holds at most `2n - 1` nodes.
         nodes.reserve(2 * n_samples - 1);
         ranges.reserve(2 * n_samples - 1);
         nodes.push(Node {
@@ -294,16 +272,13 @@ where
         let mut node = 0usize;
         while node < nodes.len() {
             let (start, end) = ranges[node];
-            // A single point, or a cell of points sharing a full code (closer than one grid
-            // cell), is a leaf.
+            // Leaf: a single point, or points sharing the same code.
             if end - start <= 1 || sorted[start as usize].0 == sorted[(end - 1) as usize].0 {
                 node += 1;
                 continue;
             }
 
-            // Tightest enclosing level: the highest bit at which the range's extreme codes
-            // differ sits in the D-bit group that first splits the range, skipping single-child
-            // chains.
+            // Level of the highest `D`-bit group in which the codes of the range differ.
             let xor = sorted[start as usize].0 ^ sorted[(end - 1) as usize].0;
             let highest_diff = xor.msb_position();
             let level = (bits - 1) - highest_diff / D as u32;
@@ -331,15 +306,12 @@ where
                 child_count += 1;
                 child_start = child_end;
             }
-            // A D-bit group has at most 2^D distinct values, so a cell never exceeds its orthants.
             debug_assert!(child_count as usize <= <Dim<D> as Morton<D>>::CHILDREN);
             nodes[node].first_child = first_child;
             nodes[node].child_count = child_count;
             node += 1;
         }
 
-        // 6a. Leaf mass and mass-weighted center of mass, per leaf. Each leaf writes only its
-        // own node. Internal centers come from the bottom-up reduction below.
         let mass_ref = &mass_of;
         let aggregate_leaf = |(node, &(start, end)): (&mut Node<T, D>, &(u32, u32))| {
             let mut center = [T::zero(); D];
@@ -375,8 +347,6 @@ where
             .filter(|(node, _)| node.first_child == SENTINEL)
             .for_each(aggregate_leaf);
 
-        // 6b. Internal mass and mass-weighted center of mass, bottom up. Children always sit
-        // at a higher arena index than their parent.
         for node in (0..nodes.len()).rev() {
             if nodes[node].first_child == SENTINEL {
                 continue;
@@ -400,9 +370,6 @@ where
             nodes[node].center_of_mass = center;
         }
 
-        // Point conservation: every input point lands in exactly one leaf, so the leaf counts
-        // must sum to the input count. Morton quantization guarantees this in exact arithmetic,
-        // and the check guards the breadth-first range bookkeeping in debug builds.
         debug_assert_eq!(
             nodes
                 .iter()
@@ -418,18 +385,16 @@ where
         ));
     }
 
-    /// Accumulates the non-edge (repulsive) Barnes-Hut forces on point `index` into
-    /// `negative_forces_row` and the normalization term `q_sum`. Iterative traversal over the arena
-    /// using `stack` as reusable scratch, a mutable slice of [`crate::morton::Morton::Stack`].
+    /// Accumulates the t-SNE repulsive force on point `index` of `y` into `negative_forces_row`,
+    /// and its contribution to the normalization term into `q_sum`.
     ///
-    /// A node is summarized by its center of mass when it is a leaf or passes the theta test, and
-    /// otherwise its children are pushed. The leaf holding the query's own point has zero distance
-    /// exactly the query coordinate. `theta_sq` is `theta * theta`.
+    /// A cell is summarized by its center of mass when it is a leaf or passes the theta test,
+    /// `theta_sq` being the squared threshold. `stack` is the traversal scratch, at least as
+    /// long as [`Morton::Stack`].
     ///
     /// # Panics
     ///
-    /// If `index >= y.len() / D` (out-of-bounds sample index) or if `stack` is shorter than
-    /// the [`Morton::Stack`] for dimension `D`.
+    /// If `index >= y.len() / D`, or if `stack` is shorter than [`Morton::Stack`].
     pub fn compute_non_edge_forces(
         &self,
         index: usize,
@@ -444,8 +409,6 @@ where
         }
         let (y_chunks, _) = y.as_chunks::<D>();
         let query = &y_chunks[index];
-        // Explicit stack with a local top cursor over `stack`, sized per dimensionality by
-        // `Morton::Stack`. No heap allocation occurs on this hot path.
         let mut top = 0usize;
         stack[top] = 0;
         top += 1;
@@ -462,12 +425,11 @@ where
             }
 
             if node.first_child == SENTINEL {
-                // Skip the query's own leaf (zero displacement), excluding the self-interaction.
+                // The query's own leaf.
                 if distance == T::zero() {
                     continue;
                 }
             } else if self.level_half_width_sq[node.level as usize] >= theta_sq * distance {
-                // The cell subtends too large an angle: descend into its children.
                 for child in 0..node.child_count as u32 {
                     stack[top] = node.first_child + child;
                     top += 1;
@@ -475,7 +437,6 @@ where
                 continue;
             }
 
-            // Summarize the cell by its center of mass.
             let inverse = (T::one() + distance).recip();
             let mut magnitude = node.mass * inverse;
             *q_sum += magnitude;
@@ -486,17 +447,16 @@ where
         }
     }
 
-    /// Accumulates the Barnes-Hut force on `query` (`D` components) into `force`, applying
-    /// `kernel` to every summarised cell. Iterative traversal using `stack` as scratch, at
-    /// least [`Morton::Stack`] entries wide.
+    /// Accumulates the force on `query` into `force`, applying `kernel` to every summarized
+    /// cell.
     ///
-    /// A cell is summarised when it is a leaf or passes the theta test, otherwise its
-    /// children are pushed. Zero-distance cells (the query's own leaf) are skipped.
-    /// `theta == 0` descends to leaves and is exact.
+    /// A cell is summarized when it is a leaf or passes the theta test. Cells at zero distance
+    /// from the query are skipped. With `theta == 0` the traversal reaches every leaf. `stack`
+    /// is the traversal scratch, at least as long as [`Morton::Stack`].
     ///
     /// # Panics
     ///
-    /// If `query.len() < D`, or if `stack` is shorter than [`Morton::Stack`] for `D`.
+    /// If `query.len() < D`, or if `stack` is shorter than [`Morton::Stack`].
     pub fn accumulate_forces<K>(
         &self,
         query: &[T],
@@ -530,8 +490,7 @@ where
 
             let is_leaf = node.first_child == SENTINEL;
             if is_leaf {
-                // Skip the query's own leaf (zero displacement), excluding the self-interaction
-                // and guarding the kernel from a zero-distance singularity.
+                // The query's own leaf.
                 if distance_sq <= T::zero() {
                     continue;
                 }
@@ -547,9 +506,8 @@ where
         }
     }
 
-    /// Driver over [`BarnesHutTree::accumulate_forces`]: force on every `D`-component row of
-    /// `queries` into the matching row of `out`, overwritten per row. Rows run in parallel under
-    /// the `parallel` feature, otherwise in sequence reusing one traversal stack.
+    /// Computes the force on every `D`-component row of `queries` with
+    /// [`BarnesHutTree::accumulate_forces`], overwriting the matching row of `out`.
     ///
     /// # Panics
     ///
@@ -588,9 +546,7 @@ where
     }
 }
 
-/// Whether every node's center of mass lies inside its Morton cell. Used only at build time in
-/// debug builds. Derives each cell from a representative member code, the node level, and the
-/// bounding box, so it needs the still-live sorted codes and ranges rather than per-node storage.
+/// Returns whether the center of mass of every node lies inside its cell.
 fn check_coms_within_cells<T, W, const D: usize>(
     nodes: &[Node<T, D>],
     ranges: &[(u32, u32)],
@@ -629,17 +585,17 @@ impl<T, W, const D: usize> BarnesHutTree<T, W, D>
 where
     W: MortonWord,
 {
-    /// Root node's center of mass as a slice.
+    /// Returns the center of mass of the root.
     pub(crate) fn root_center_of_mass(&self) -> &[T] {
         self.nodes.first().map_or(&[], |node| &node.center_of_mass)
     }
 
-    /// Number of nodes in the arena.
+    /// Returns the number of nodes.
     pub(crate) fn node_count(&self) -> usize {
         self.nodes.len()
     }
 
-    /// First child of the root (SENTINEL if leaf).
+    /// Returns the first child of the root, [`SENTINEL`] for a leaf.
     pub(crate) fn root_first_child(&self) -> u32 {
         self.nodes.first().map_or(SENTINEL, |node| node.first_child)
     }
@@ -649,7 +605,7 @@ where
 mod tests {
     use super::*;
 
-    /// A deterministic linear congruential generator, so the tests need no RNG dependency.
+    /// Pseudo random points from a linear congruential generator.
     fn lcg_cloud(n: usize, dim: usize, mut state: u64) -> Vec<f32> {
         let mut data = Vec::with_capacity(n * dim);
         for _ in 0..n * dim {
@@ -662,7 +618,7 @@ mod tests {
         data
     }
 
-    /// The mean of every point, the value the root center of mass must equal.
+    /// Mean of the points.
     fn mean<const D: usize>(y: &[f32], n: usize) -> [f32; D] {
         let mut sum = [0.0f32; D];
         let (points, _) = y.as_chunks::<D>();
@@ -680,7 +636,6 @@ mod tests {
     fn build_conserves_points_and_keeps_coms_in_cells_2d() {
         const N: usize = 2_000;
         let mut data = lcg_cloud(N, 2, 17);
-        // Offset far from the origin so a center of mass dragged toward it escapes its cell.
         for value in data.iter_mut() {
             *value += 100.0;
         }
@@ -696,7 +651,6 @@ mod tests {
         assert_eq!(arena.root_count(), N);
     }
 
-    /// The root center of mass is the mean of all points, regardless of tree structure.
     #[test]
     fn root_center_of_mass_equals_the_mean() {
         const N: usize = 1_000;
@@ -708,20 +662,16 @@ mod tests {
         assert!((root[1] - expected[1]).abs() < 1e-3);
     }
 
-    /// Points closer than one grid cell collapse to a single leaf with the summed mass, the
-    /// duplicate-handling path. Every point still appears exactly once (conservation).
     #[test]
     fn duplicate_points_collapse_to_one_leaf() {
         const N: usize = 500;
         let data = vec![3.5f32; N * 2];
         let arena = BarnesHutTree::<f32, u64, 2>::new_uniform(&data);
         assert_eq!(arena.root_count(), N);
-        // All identical: the root itself is the single collapsed leaf.
         assert_eq!(arena.node_count(), 1);
         assert_eq!(arena.root_first_child(), SENTINEL);
     }
 
-    /// A single point builds a one-node arena whose center of mass is that point.
     #[test]
     fn single_point_builds_a_leaf_root() {
         let data = [2.0f32, -1.0];
@@ -732,7 +682,6 @@ mod tests {
         assert_eq!(com, &[2.0, -1.0]);
     }
 
-    /// An empty input builds an empty arena and the force pass is a no-op.
     #[test]
     fn empty_input_builds_empty_arena() {
         let arena = BarnesHutTree::<f32, u64, 2>::new_uniform(&[]);
@@ -745,7 +694,6 @@ mod tests {
         assert_eq!(q_sum, 0.0);
     }
 
-    /// Smoke test for the 4D arena path: the build conserves points and produces a tree.
     #[test]
     fn build_conserves_points_4d() {
         const N: usize = 1_000;
@@ -754,11 +702,8 @@ mod tests {
         assert_eq!(arena.root_count(), N);
     }
 
-    /// Non-trivial force computation: with two well-separated points the repulsive force on
-    /// each must point away from the other, and `q_sum` must be positive.
     #[test]
     fn repulsive_forces_point_away_from_each_other() {
-        // Two points far apart on the x-axis.
         let data = [-5.0f32, 0.0, 5.0, 0.0];
         let arena = BarnesHutTree::<f32, u64, 2>::new_uniform(&data);
         assert_eq!(arena.root_count(), 2);
@@ -766,7 +711,6 @@ mod tests {
         let theta_sq = 0.25;
         let mut stack = <Dim<2> as Morton<2>>::empty_stack();
 
-        // Force on point 0 (at -5, 0) should point left (negative x).
         let mut forces0 = [0.0f32; 2];
         let mut q_sum0 = 0.0f32;
         arena.compute_non_edge_forces(0, theta_sq, &data, &mut forces0, &mut q_sum0, &mut stack);
@@ -776,7 +720,6 @@ mod tests {
         );
         assert!(q_sum0 > 0.0, "q_sum must be positive");
 
-        // Force on point 1 (at 5, 0) should point right (positive x).
         let mut forces1 = [0.0f32; 2];
         let mut q_sum1 = 0.0f32;
         arena.compute_non_edge_forces(1, theta_sq, &data, &mut forces1, &mut q_sum1, &mut stack);
@@ -787,11 +730,8 @@ mod tests {
         assert!(q_sum1 > 0.0, "q_sum must be positive");
     }
 
-    /// Force computation with multiple points spread across quadrants: the net force on a
-    /// quadrant center must point roughly toward the quadrant diagonal.
     #[test]
     fn repulsive_forces_with_multiple_points() {
-        // Four points at the corners of a square.
         let data = [-1.0f32, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
         let arena = BarnesHutTree::<f32, u64, 2>::new_uniform(&data);
         assert_eq!(arena.root_count(), 4);
@@ -799,7 +739,6 @@ mod tests {
         let theta_sq = 0.25;
         let mut stack = <Dim<2> as Morton<2>>::empty_stack();
 
-        // Force on point 0 (at -1, -1) should point roughly down-left.
         let mut forces = [0.0f32; 2];
         let mut q_sum = 0.0f32;
         arena.compute_non_edge_forces(0, theta_sq, &data, &mut forces, &mut q_sum, &mut stack);
@@ -808,7 +747,6 @@ mod tests {
         assert!(q_sum > 0.0, "q_sum must be positive");
     }
 
-    /// Smoke test for the 5D arena path using the u128 Morton word type.
     #[test]
     fn build_conserves_points_5d() {
         const N: usize = 500;
@@ -817,7 +755,6 @@ mod tests {
         assert_eq!(arena.root_count(), N);
     }
 
-    /// Smoke test for the 6D arena path using the u128 Morton word type.
     #[test]
     fn build_conserves_points_6d() {
         const N: usize = 400;
@@ -826,7 +763,6 @@ mod tests {
         assert_eq!(arena.root_count(), N);
     }
 
-    /// Smoke test for the 7D arena path using the u128 Morton word type.
     #[test]
     fn build_conserves_points_7d() {
         const N: usize = 300;
@@ -835,8 +771,6 @@ mod tests {
         assert_eq!(arena.root_count(), N);
     }
 
-    /// Rebuild reuses buffers: the second build over a different cloud must produce
-    /// the correct point count and a different center of mass.
     #[test]
     fn rebuild_reuses_buffers() {
         let mut arena = BarnesHutTree::<f32, u64, 2>::empty();
@@ -850,15 +784,11 @@ mod tests {
         assert_eq!(arena.root_count(), 500);
         let com2: Vec<f32> = arena.root_center_of_mass().to_vec();
 
-        // Different seeds produce different clouds, so centers of mass must differ.
         assert!(com1[0] != com2[0] || com1[1] != com2[1]);
     }
 
-    /// Force computation in 3D: with three points forming a triangle the repulsive
-    /// force on each must point away from the triangle centroid.
     #[test]
     fn repulsive_forces_in_3d() {
-        // Three points forming an equilateral triangle in the xy-plane.
         let data = [0.0f32, 0.0, 0.0, 10.0, 0.0, 0.0, 5.0, 8.66, 0.0];
         let arena = BarnesHutTree::<f32, u64, 3>::new_uniform(&data);
         assert_eq!(arena.root_count(), 3);
@@ -866,19 +796,15 @@ mod tests {
         let theta_sq = 0.25;
         let mut stack = <Dim<3> as Morton<3>>::empty_stack();
 
-        // Centroid is at (5, 2.887, 0). Force on point 0 (0,0,0) should point away.
         let mut forces = [0.0f32; 3];
         let mut q_sum = 0.0f32;
         arena.compute_non_edge_forces(0, theta_sq, &data, &mut forces, &mut q_sum, &mut stack);
-        // The force should have a component pointing away from the centroid.
         assert!(q_sum > 0.0, "q_sum must be positive");
-        // The force magnitude should be nonzero (points are well-separated).
         let mag = (forces[0] * forces[0] + forces[1] * forces[1] + forces[2] * forces[2]).sqrt();
         assert!(mag > 1e-6, "force magnitude should be nonzero");
     }
 
-    /// Smooth, finite repulsion kernel: `mass / (1 + distance_squared)` on the displacement.
-    /// Linear in `mass`, so a collapsed multi-point leaf keeps the direct reference below exact.
+    /// Repulsion kernel `mass / (1 + distance_squared)`.
     fn repulse<const D: usize>(
         displacement: &[f32; D],
         distance_squared: f32,
@@ -892,8 +818,7 @@ mod tests {
         }
     }
 
-    /// Direct O(n^2) force on every point from every other under [`repulse`], the exact value a
-    /// theta == 0 Barnes-Hut traversal must reproduce.
+    /// Direct `O(n^2)` force on every point under [`repulse`].
     fn direct_forces<const D: usize>(y: &[f32], n: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; n * D];
         for i in 0..n {
@@ -920,9 +845,6 @@ mod tests {
         out
     }
 
-    /// At theta == 0 the traversal descends to every leaf, so `accumulate_all` reproduces the
-    /// direct sum. Runs in whichever build is active, holding the sequential fallback to the same
-    /// reference as the rayon path.
     #[test]
     fn accumulate_all_matches_direct_sum_at_theta_zero() {
         const N: usize = 400;
@@ -935,7 +857,6 @@ mod tests {
         let expected = direct_forces::<D>(&data, N);
 
         for (component, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
-            // Only float reordering separates the two, far below a dropped-point error.
             let tolerance = 1e-3 * e.abs().max(1.0);
             assert!(
                 (g - e).abs() <= tolerance,
@@ -944,8 +865,6 @@ mod tests {
         }
     }
 
-    /// The driver must reproduce a plain per-row `accumulate_forces` loop bit for bit, since rows
-    /// are independent. Checked at an exact (theta == 0) and an approximating (theta == 0.5) case.
     #[test]
     fn accumulate_all_agrees_with_per_row_forces() {
         const N: usize = 300;

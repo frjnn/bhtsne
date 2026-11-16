@@ -9,23 +9,20 @@ mod morton;
 pub use arena::BarnesHutTree;
 pub use morton::{Dim, Morton, MortonWord};
 
-/// Per-cell force contribution, the pluggable half of the Barnes-Hut traversal.
+/// Force law applied to every summarized cell of a Barnes-Hut traversal.
 ///
 /// [`BarnesHutTree::accumulate_forces`] and [`BarnesHutTree::accumulate_all`] call
-/// [`ForceKernel::accumulate`] once per summarised cell (a leaf, or an internal cell
-/// passing the theta test), handing it the cell's summary. The kernel turns that summary
-/// into a force, so the force law lives entirely in the kernel and never in the tree.
+/// [`ForceKernel::accumulate`] once per summarized cell: a leaf, or an internal cell
+/// passing the theta test.
 ///
-/// The blanket implementation covers any closure of the matching shape, `#[inline]`d so
-/// a monomorphised call compiles down to inline arithmetic.
+/// Implemented for every closure of the matching signature.
 ///
 /// # Example
 ///
 /// ```
 /// use barnes_hut_tree::BarnesHutTree;
 ///
-/// // Inverse-cube repulsion: push the query away from a summarised cell with magnitude
-/// // `mass / distance^3` on the displacement, one axis at a time.
+/// // Inverse-cube repulsion.
 /// let kernel = |displacement: &[f32; 2],
 ///               distance_squared: f32,
 ///               mass: f32,
@@ -43,13 +40,11 @@ pub use morton::{Dim, Morton, MortonWord};
 /// assert!(forces.iter().all(|value| value.is_finite()));
 /// ```
 pub trait ForceKernel<T, const D: usize> {
-    /// Adds the force from a cell of summed `mass` whose center of mass sits at
-    /// `displacement` from the query (the vector `query - center_of_mass`, squared length
-    /// `distance_squared`) into `force`. `distance_squared` is always strictly positive:
-    /// the traversal skips zero-distance cells before calling the kernel. `is_leaf` is
-    /// true for a leaf holding actual points, false for an internal summary. A kernel that
-    /// treats near contact differently from the far field (as FM3 does, doubling the leaf
-    /// charge) uses this flag.
+    /// Adds to `force` the contribution of a cell of total `mass`.
+    ///
+    /// `displacement` is the vector `query - center_of_mass` and `distance_squared` its
+    /// squared length, always strictly positive. `is_leaf` tells a leaf from an internal
+    /// cell.
     fn accumulate(
         &self,
         displacement: &[T; D],

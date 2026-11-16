@@ -7,7 +7,7 @@ use num_traits::{AsPrimitive, Float, float::FloatCore};
 
 use bhtsne::{FftNum, Neighbor};
 
-/// The scalar bound bundle the t-SNE solver requires, satisfied by both floats.
+/// Scalar types the benchmarks run on.
 pub trait Scalar:
     Float
     + FloatCore
@@ -43,7 +43,7 @@ pub fn cast<T: Float>(x: f64) -> T {
     T::from(x).expect("should convert to float")
 }
 
-/// Deterministic pseudo random samples, reproducible and RNG-free.
+/// Pseudo random samples from a linear congruential generator.
 pub fn lcg<T: Scalar>(n: usize, dim: usize, mut state: u64) -> Vec<T> {
     let mut data = Vec::with_capacity(n * dim);
     for _ in 0..n * dim {
@@ -69,8 +69,7 @@ pub fn euclidean<T: Scalar>(a: &[T], b: &[T]) -> T {
     sq_euclidean(a, b).sqrt()
 }
 
-/// Exact k nearest neighbors per sample, ascending distance, excluding self.
-/// Built once, outside the timed section.
+/// Exact k nearest neighbors per sample, sorted by ascending distance, excluding self.
 #[allow(dead_code)]
 pub fn brute_force_neighbors<T: Scalar>(samples: &[&[T]], k: usize) -> Vec<Vec<Neighbor<T>>> {
     (0..samples.len())

@@ -1,6 +1,4 @@
-//! Real-input FFT engine behind the interpolation-based repulsion of
-//! [`super::interpolation`] (the FIt-SNE path), built on [`rustfft`] and
-//! [`realfft`].
+//! Real-input FFT of the interpolation grid, built on [`rustfft`] and [`realfft`].
 
 use std::sync::Arc;
 
@@ -12,11 +10,10 @@ use rustfft::{Fft, FftNum, FftPlanner, num_complex::Complex};
 
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
-/// Transpose block size.
+/// Side of the square tiles the transpose proceeds by.
 const TR_BLOCK: usize = 32;
 
-/// Cached real and complex plans for one per-axis transform length, with the separable
-/// 1-D/2-D drivers and a reused transpose scratch.
+/// Real and complex FFT plans of a `len`-long axis, with their scratch buffers.
 #[derive(Clone)]
 pub(crate) struct FftGrid<T: FftNum> {
     len: usize,
@@ -31,11 +28,7 @@ pub(crate) struct FftGrid<T: FftNum> {
 }
 
 impl<T: FftNum + Float> FftGrid<T> {
-    /// Plans the real and complex transforms for the given per-axis `len`.
-    ///
-    /// # Arguments
-    ///
-    /// `len` - axis length.
+    /// Plans the transforms of a `len`-long axis.
     pub(crate) fn new(len: usize) -> Self {
         let mut real_planner = RealFftPlanner::<T>::new();
         let mut planner = FftPlanner::<T>::new();
@@ -46,9 +39,6 @@ impl<T: FftNum + Float> FftGrid<T> {
         let col_forward = planner.plan_fft_forward(len);
         let col_inverse = planner.plan_fft_inverse(len);
 
-        // One scratch slot per worker, each sized to the most demanding of the four
-        // plans. The worker count is a starting estimate; `resize_scratch_to_pool`
-        // refits it to the pool actually running each transform.
         let scratch_len = r2c
             .get_scratch_len()
             .max(c2r.get_scratch_len())
@@ -70,8 +60,7 @@ impl<T: FftNum + Float> FftGrid<T> {
         }
     }
 
-    /// Rows per parallel job so the work splits into at most one batch per scratch
-    /// slot; each job then walks its rows through a single preallocated slot.
+    /// Returns the number of rows per rayon job, one job per scratch slot.
     #[inline]
     fn batch_rows(&self, n_rows: usize) -> usize {
         let workers = self.scratch.len() / self.scratch_len;
@@ -79,8 +68,7 @@ impl<T: FftNum + Float> FftGrid<T> {
         n_rows.div_ceil(workers.max(1)).max(1)
     }
 
-    /// Re-sizes the scratch pool to one slot per thread of the pool the transform is
-    /// *currently* running in, rather than the one active when the grid was built.
+    /// Sizes the scratch to one slot per thread of the current rayon pool.
     fn resize_scratch_to_pool(&mut self) {
         let needed = rayon::current_num_threads().max(1) * self.scratch_len;
         if self.scratch.len() != needed {
@@ -89,15 +77,14 @@ impl<T: FftNum + Float> FftGrid<T> {
         }
     }
 
-    /// Number of complex samples in the half-spectrum of a `DIMS`-dimensional grid:
+    /// Returns the number of complex samples of the half-spectrum of a `DIMS`-dimensional grid,
     /// `len^(DIMS - 1) * (len / 2 + 1)`.
     pub(crate) const fn spectrum_len<const DIMS: usize>(&self) -> usize {
         self.len.pow((DIMS - 1) as u32) * self.spectrum_cols
     }
 
-    /// Forward transform of a real `len^DIMS` grid into its half `spectrum`.
-    ///
-    /// `DIMS` is the caller's embedding dimensionality and is either `1` or `2`.
+    /// Forward transform of a real `len^DIMS` grid into its half `spectrum`, for `DIMS` of 1 or
+    /// 2.
     pub(crate) fn forward<const DIMS: usize>(
         &mut self,
         grid: &mut [T],
@@ -110,12 +97,8 @@ impl<T: FftNum + Float> FftGrid<T> {
         }
     }
 
-    /// Inverse transform of a half `spectrum` back to a real `len^DIMS` grid.
-    ///
-    /// Unnormalized, like the underlying transforms; the caller folds the
-    /// `1 / len^DIMS` factor into the kernel spectrum.
-    ///
-    /// The `spectrum` is consumed as scratch.
+    /// Unnormalized inverse transform of a half `spectrum` into a real `len^DIMS` grid. The
+    /// content of `spectrum` is overwritten.
     pub(crate) fn inverse<const DIMS: usize>(
         &mut self,
         spectrum: &mut [Complex<T>],
@@ -129,9 +112,7 @@ impl<T: FftNum + Float> FftGrid<T> {
         self.rows_c2r(spectrum, grid);
     }
 
-    /// Transforms the second axis of a 2-D half-spectrum by transposing it so
-    /// each column becomes a contiguous row, running the length-`len` complex
-    /// transform over those rows, and transposing back.
+    /// Transforms the second axis of a 2-D half-spectrum.
     fn column_pass(&mut self, forward: bool, spectrum: &mut [Complex<T>]) {
         let (m, h) = (self.len, self.spectrum_cols);
 
@@ -161,9 +142,8 @@ impl<T: FftNum + Float> FftGrid<T> {
             });
     }
 
-    /// Complex-to-real transform of every length-`spectrum_cols` row of `spectrum`
-    /// back to a length-`len` row of `grid`. The spectrum rows are consumed as
-    /// scratch.
+    /// Complex-to-real transform of every length-`spectrum_cols` row of `spectrum` into the
+    /// matching length-`len` row of `grid`. The content of `spectrum` is overwritten.
     fn rows_c2r(&mut self, spectrum: &mut [Complex<T>], grid: &mut [T]) {
         let (m, h, slot_len) = (self.len, self.spectrum_cols, self.scratch_len);
         let batch = self.batch_rows(grid.len() / m);
@@ -183,8 +163,7 @@ impl<T: FftNum + Float> FftGrid<T> {
             });
     }
 
-    /// In-place complex transform of every contiguous length-`m` row of the transpose
-    /// buffer (the columns of the half-spectrum), batched per worker over the pool.
+    /// In-place complex transform of every length-`m` row of the transpose buffer.
     fn column_rows(&mut self, m: usize, forward: bool) {
         let slot_len = self.scratch_len;
         let batch = self.batch_rows(self.transpose.len() / m);
@@ -207,8 +186,7 @@ impl<T: FftNum + Float> FftGrid<T> {
     }
 }
 
-/// Zeros the imaginary part of the bins; they are real in exact arithmetic,
-/// so this only discards accumulated float noise.
+/// Zeroes the imaginary part of the bins that are real for a real input.
 #[inline]
 fn clear_real_axis_imag<T: FftNum + Float>(spectrum: &mut [Complex<T>], m: usize, h: usize) {
     let even = m.is_multiple_of(2);
@@ -298,7 +276,6 @@ mod tests {
         let a: Vec<f64> = (0..total).map(|_| rng.random_range(-0.5..0.5)).collect();
         let b: Vec<f64> = (0..total).map(|_| rng.random_range(-0.5..0.5)).collect();
 
-        // Direct 2-D circular convolution.
         let mut direct = vec![0.0; total];
         for ki in 0..m {
             for kj in 0..m {
@@ -339,7 +316,6 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0xD00D);
         let original: Vec<f64> = (0..total).map(|_| rng.random_range(-0.5..0.5)).collect();
 
-        // Built against the ambient pool.
         let mut grid = FftGrid::<f64>::new(m);
 
         for threads in [1usize, 3, 8] {

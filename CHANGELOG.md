@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.14
+
+Fix `tSNE::kl_divergence` after `barnes_hut`, `barnes_hut_with_neighbors`, `fit_sne`, and `fit_sne_with_neighbors`. The sparse Kullback-Leibler sum read the affinity of each edge at the index of its sample rather than at its own, so the reported divergence was wrong. The fit itself is unaffected, as is the divergence reported after `exact`.
+
+Revise the documentation. The defaults listed by `tSNE::new` now match the implementation.
+
 ## 0.7.11
 
 Split the crate into a Cargo workspace with the Morton (Z-order) linear tree extracted into a new `barnes-hut-tree` companion crate that `bhtsne` now depends on. The extracted crate exposes `Arena`, `Morton`, `MortonWord`, and `Dim`, so any other force-approximation problem can reuse the tree directly without pulling in the tSNE optimizer. The `bhtsne` public API is unchanged.

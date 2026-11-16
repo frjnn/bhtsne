@@ -1,8 +1,8 @@
-//! 3D Morton codec: 21 bits per axis.
+//! 3D Morton codec, 21 bits per axis.
 
 use super::{Dim, Morton};
 
-/// Spreads the low 21 bits of `x` so each lands three positions apart, the 3D Morton building block.
+/// Spreads the low 21 bits of `x` three positions apart.
 #[inline]
 const fn part_1by2(mut x: u64) -> u64 {
     x &= 0x1f_ffff;
@@ -14,7 +14,7 @@ const fn part_1by2(mut x: u64) -> u64 {
     (x | (x << 2)) & 0x1249_2492_4924_9249
 }
 
-/// Inverse of [`part_1by2`]: gathers every third bit back into the low 21 bits.
+/// Gathers every third bit of `x` into the low 21 bits.
 #[inline]
 const fn compact_1by2(mut x: u64) -> u64 {
     x &= 0x1249_2492_4924_9249;

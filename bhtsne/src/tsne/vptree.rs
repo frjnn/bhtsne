@@ -16,8 +16,7 @@ struct Node<T: Float> {
     right: u32,
 }
 
-/// Which side of its parent a frame's node hangs off, so the build can wire the link once the
-/// node's arena index is known.
+/// Side of its parent a node hangs off.
 enum Side {
     Root,
     Left,
@@ -35,22 +34,21 @@ impl<T: Float> Default for Node<T> {
     }
 }
 
-/// An item on the intermediate result heap. It is used to store results from the nearest neighbors
-/// search performed of the vantage point tree.
+/// A candidate nearest neighbor.
 struct HeapItem<T: Float> {
-    // Index of a sample.
+    /// Index of the sample.
     index: usize,
-    // Distance of the sample from the target.
+    /// Distance of the sample from the target.
     distance: T,
 }
 
-/// Reusable per-search scratch.
+/// Buffers reused across searches.
 pub(crate) struct SearchScratch<T: Float> {
-    /// Bounded max-heap of the current k best candidates, ordered by distance.
+    /// Max-heap of the current `k` best candidates.
     heap: BinaryHeap<HeapItem<T>>,
-    /// Explicit traversal stack standing in for recursion in [`VPTree::look_up`].
+    /// Traversal stack.
     stack: Vec<u32>,
-    /// The heap drained into ascending order, read back into the caller's output rows.
+    /// Candidates by descending distance.
     results: Vec<HeapItem<T>>,
 }
 
@@ -72,7 +70,7 @@ impl<T: Float> PartialOrd for HeapItem<T> {
 
 impl<T: Float> PartialEq for HeapItem<T> {
     fn eq(&self, other: &Self) -> bool {
-        // NaN == NaN for heap consistency; partial_cmp would say they differ.
+        // NaNs compare equal.
         self.distance.is_nan() && other.distance.is_nan() || self.distance == other.distance
     }
 }
@@ -81,7 +79,7 @@ impl<T: Float> Eq for HeapItem<T> {}
 
 impl<T: Float> Ord for HeapItem<T> {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Total order: NaN sorts after all finite values.
+        // NaNs sort after every other value.
         match (self.distance.is_nan(), other.distance.is_nan()) {
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,
@@ -113,8 +111,6 @@ impl<'a, T: Float + Send + Sync, U> VPTree<'a, T, U> {
         F: Fn(&U, &U) -> T,
     {
         let mut tree = VPTree {
-            // Need to swap some references around, don't want to move original data.
-            // Also need to keep track of the original position, as it will differ.
             items: items.iter().enumerate().collect(),
             nodes: Vec::new(),
         };
@@ -123,8 +119,7 @@ impl<'a, T: Float + Send + Sync, U> VPTree<'a, T, U> {
         tree
     }
 
-    /// Builds the flat tree over `items`. Iterative, with an explicit frame stack standing in for
-    /// recursion: each frame is a half-open `items` range and the parent slot its node fills.
+    /// Builds the tree over `items`.
     ///
     /// # Arguments
     ///
@@ -139,17 +134,14 @@ impl<'a, T: Float + Send + Sync, U> VPTree<'a, T, U> {
         }
 
         let mut rng = super::make_rng();
-        // Cached (distance, item) pairs for the current partition, reused across frames.
         let mut partition: Vec<(T, (usize, &'a U))> = Vec::new();
         let mut stack = vec![(0usize, n, SENTINEL, Side::Root)];
 
         while let Some((lower, upper, parent, side)) = stack.pop() {
-            // An empty range contributes no node; the parent's link stays SENTINEL.
             if lower == upper {
                 continue;
             }
 
-            // Allocate this node and wire it to its parent.
             let node_index = self.nodes.len() as u32;
             self.nodes.push(Node {
                 item: lower as u32,
@@ -169,8 +161,6 @@ impl<'a, T: Float + Send + Sync, U> VPTree<'a, T, U> {
                 let vantage = self.items[lower].1;
                 let median = (upper + lower) / 2;
 
-                // Cache the vantage-to-candidate distances once, then select the median on the
-                // cached scalars.
                 partition.clear();
                 partition.extend(
                     self.items[lower + 1..upper]
@@ -181,7 +171,6 @@ impl<'a, T: Float + Send + Sync, U> VPTree<'a, T, U> {
                 partition.select_nth_unstable_by(k, |(a, ..), (b, ..)| {
                     a.partial_cmp(b).unwrap_or(Ordering::Equal)
                 });
-                // Write the partitioned order back into `items`.
                 for (slot, &(_, pair)) in self.items[lower + 1..upper]
                     .iter_mut()
                     .zip(partition.iter())
@@ -199,10 +188,10 @@ impl<'a, T: Float + Send + Sync, U> VPTree<'a, T, U> {
     }
 
     /// Auxiliary function that searches for the k nearest neighbors of an item, accumulating them on
-    /// `heap`.
+    /// `heap`. `tau` tracks the distance of the farthest neighbor found.
     fn look_up<F>(
         &self,
-        tau: &mut T, // Tracks the distances to the farthest point in the results.
+        tau: &mut T,
         target: &U,
         k: usize,
         heap: &mut BinaryHeap<HeapItem<T>>,
@@ -214,14 +203,12 @@ impl<'a, T: Float + Send + Sync, U> VPTree<'a, T, U> {
         if self.nodes.is_empty() {
             return;
         }
-        // Reused across searches: start each traversal from the root.
         stack.clear();
         stack.push(0);
 
         while let Some(node_index) = stack.pop() {
             let node = &self.nodes[node_index as usize];
             let (original_position, point) = self.items[node.item as usize];
-            // Compute distances between target and current node.
             let distance: T = metric_f(point, target);
             if distance < *tau {
                 // If current node is within the radius tau
@@ -240,7 +227,6 @@ impl<'a, T: Float + Send + Sync, U> VPTree<'a, T, U> {
                 }
             }
 
-            // Return if we arrived at a leaf.
             if node.left == SENTINEL && node.right == SENTINEL {
                 continue;
             }
@@ -295,9 +281,7 @@ impl<'a, T: Float + Send + Sync, U> VPTree<'a, T, U> {
         let (neighbors_indices, distances) = out;
         debug_assert_eq!(neighbors_indices.len(), distances.len());
 
-        // Reuse the per-worker priority queue to store intermediate results on.
         scratch.heap.clear();
-        // Perform the search.
         self.look_up(
             &mut T::infinity(),
             target,

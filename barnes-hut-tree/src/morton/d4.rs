@@ -1,8 +1,8 @@
-//! 4D Morton codec: 16 bits per axis.
+//! 4D Morton codec, 16 bits per axis.
 
 use super::{Dim, Morton};
 
-/// Spreads the low 16 bits of `x` so each lands four positions apart, the 4D Morton building block.
+/// Spreads the low 16 bits of `x` four positions apart.
 #[inline]
 const fn part_1by3(mut x: u64) -> u64 {
     x &= 0x0000_0000_0000_ffff;
@@ -13,7 +13,7 @@ const fn part_1by3(mut x: u64) -> u64 {
     (x | (x << 3)) & 0x1111_1111_1111_1111
 }
 
-/// Inverse of [`part_1by3`]: gathers every fourth bit back into the low 16 bits.
+/// Gathers every fourth bit of `x` into the low 16 bits.
 #[inline]
 const fn compact_1by3(mut x: u64) -> u64 {
     x &= 0x1111_1111_1111_1111;

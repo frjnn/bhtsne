@@ -1,24 +1,11 @@
-//! 5D Morton codec: 25 bits per axis.
-//!
-//! Uses a lookup table for the bit spreader since the final gap of 4 (five positions apart) does
-//! not decompose as powers of two, which breaks the standard binary-doubling shift-and-mask
-//! algorithm used for D in {2, 3, 4}.
-//!
-//! The 25 bits are split into six 4-bit nibbles (24 bits) plus one remaining bit. Each nibble is
-//! spread via a small lookup table and the results are concatenated at 20-bit offsets. The final
-//! interleaved code uses 125 bits (25 * 5), fitting in `u128`.
+//! 5D Morton codec, 25 bits per axis.
 
 use super::{Dim, Morton};
 
-/// Spreads the low 25 bits of `x` so each lands five positions apart (four gaps), the 5D Morton
-/// building block.
-///
-/// The low 24 bits are split into six 4-bit nibbles. Each nibble is spread via a lookup table
-/// and the six results are concatenated at 20-bit offsets. Bit 24 is placed directly at position
-/// 120.
+/// Spreads the low 25 bits of `x` five positions apart.
 #[inline]
 const fn part_1by4(x: u128) -> u128 {
-    // Spread table for a single 4-bit nibble: bit i at position 5*i.
+    // `SPREAD[n]` holds bit `i` of the nibble `n` at position `5 * i`.
     const SPREAD: [u128; 16] = [
         0x0000_0000_0000_0000,
         0x0000_0000_0000_0001,
@@ -55,7 +42,7 @@ const fn part_1by4(x: u128) -> u128 {
         | ((x >> 24) & 1) << 120
 }
 
-/// Inverse of [`part_1by4`]: gathers every fifth bit back into the low 25 bits.
+/// Gathers every fifth bit of `code` into the low 25 bits.
 #[inline]
 const fn compact_1by4(code: u128) -> u128 {
     (code & 1)

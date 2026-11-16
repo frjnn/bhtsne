@@ -12,7 +12,6 @@ const SEED: u64 = 123456;
 const THETA: f32 = 0.5;
 const SIZES: &[usize] = &[100_000, 200_000, 500_000, 1_000_000, 2_000_000];
 
-/// Euclidean distance.
 fn euclid(x: &[f32], y: &[f32]) -> f32 {
     x.iter()
         .zip(y)
@@ -21,8 +20,7 @@ fn euclid(x: &[f32], y: &[f32]) -> f32 {
         .sqrt()
 }
 
-/// `n` points drawn from `K` isotropic Gaussian blobs in `DIM` dimensions, from a
-/// seeded RNG so the dataset is reproducible.
+/// Draws `n` points from `K` isotropic Gaussian blobs in `DIM` dimensions.
 fn blobs(n: usize, seed: u64) -> Vec<f32> {
     let mut rng = StdRng::seed_from_u64(seed);
     let center = Normal::new(0.0f32, 6.0).unwrap();
@@ -52,7 +50,6 @@ fn main() {
         let (data_rows, _) = data.as_chunks::<DIM>();
         let rows: Vec<&[f32]> = data_rows.iter().map(|row| row.as_slice()).collect();
 
-        // Build the affinity graph once.
         let aff = {
             let mut warm: tSNE<f32, &[f32]> = tSNE::new(&rows);
             warm.perplexity(30.0).epochs(0).fit_sne(|a, b| euclid(a, b));
@@ -61,7 +58,6 @@ fn main() {
                 .expect("should have pre-computed affinities")
         };
 
-        // Measures the fitting loop.
         let start_fit_sne = Instant::now();
         tSNE::<f32, _>::new(&rows)
             .with_affinities(aff.clone())
@@ -69,12 +65,12 @@ fn main() {
             .fit_sne(|x, y| euclid(x, y));
         let end_fit_sne = start_fit_sne.elapsed().as_secs_f64();
 
-        let start_bh_tnse = Instant::now();
+        let start_bh_tsne = Instant::now();
         tSNE::<f32, _>::new(&rows)
             .with_affinities(aff.clone())
             .epochs(1000)
             .barnes_hut(THETA, |x, y| euclid(x, y));
-        let end_bh_tsne = start_bh_tnse.elapsed().as_secs_f64();
+        let end_bh_tsne = start_bh_tsne.elapsed().as_secs_f64();
 
         println!(
             "{n:>8}  {end_fit_sne:>11.1}  {end_bh_tsne:>11.1}  {:>6.2}x",

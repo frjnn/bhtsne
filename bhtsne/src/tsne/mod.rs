@@ -22,19 +22,15 @@ use num_traits::{AsPrimitive, Float, float::FloatCore};
 
 use rustfft::FftNum;
 
-/// Adaptive-gain constants shared by the exact and approximate updates: the gain is
-/// bumped by `GAIN_INCREMENT` when the gradient and velocity disagree in sign,
-/// decayed by `GAIN_DECAY` when they agree, floored at `MIN_GAIN`, and capped at `MAX_GAIN`.
+/// Increment, decay factor, and bounds of the adaptive gains.
 const GAIN_INCREMENT: f64 = 0.2;
 const GAIN_DECAY: f64 = 0.8;
 const MIN_GAIN: f64 = 0.01;
 const MAX_GAIN: f64 = 2.0;
 
-/// Per-epoch scalars for the fused [`gradient_descent_step`].
+/// Scalars of a [`gradient_descent_step`].
 pub(super) struct GradientStep<T> {
-    /// Learning rate.
     pub learning_rate: T,
-    /// Momentum coefficient.
     pub momentum: T,
     /// Reciprocal of the `Q` normalization term `Z`.
     pub inverse_norm: T,
@@ -76,11 +72,10 @@ pub(super) fn prepare_buffers<T: Float + Send + Sync>(
     gains: &mut Vec<T>,
     grad_entries: usize,
 ) {
-    // Prepares the buffers.
-    y.resize(grad_entries, T::zero()); // Embeddings.
-    dy.resize(grad_entries, T::zero()); // Gradient.
-    uy.resize(grad_entries, T::zero()); // Momentum buffer.
-    gains.resize(grad_entries, T::one()); // Gains.
+    y.resize(grad_entries, T::zero());
+    dy.resize(grad_entries, T::zero());
+    uy.resize(grad_entries, T::zero());
+    gains.resize(grad_entries, T::one());
 }
 
 /// Empties the buffers after the termination of the algorithm. Frees memory allocated by
@@ -98,18 +93,12 @@ pub(super) fn clear_buffers<T: Float + Send + Sync>(
     uy: &mut Vec<T>,
     gains: &mut Vec<T>,
 ) {
-    // Empties the buffers.
-    *dy = Vec::new(); // Gradient.
-    *uy = Vec::new(); // Momentum buffer.
-    *gains = Vec::new(); // Gains.
+    *dy = Vec::new();
+    *uy = Vec::new();
+    *gains = Vec::new();
 }
 
-/// Returns the source of randomness used by the crate. On targets where an entropy
-/// source is available this is the thread local generator. This includes
-/// wasm32-unknown-unknown when the wasm_js feature is enabled, in which case entropy
-/// comes from the JavaScript host through getrandom. Otherwise, on
-/// wasm32-unknown-unknown no entropy source exists, so a small deterministic generator
-/// with a fixed seed is used instead.
+/// Returns the random number generator of the crate, seeded from the system entropy.
 #[cfg(any(
     not(all(target_arch = "wasm32", target_os = "unknown")),
     feature = "wasm_js"
@@ -118,12 +107,7 @@ pub(super) fn make_rng() -> impl rand::Rng {
     rand::rng()
 }
 
-/// Returns the source of randomness used by the crate. On targets where an entropy
-/// source is available this is the thread local generator. This includes
-/// wasm32-unknown-unknown when the wasm_js feature is enabled, in which case entropy
-/// comes from the JavaScript host through getrandom. Otherwise, on
-/// wasm32-unknown-unknown no entropy source exists, so a small deterministic generator
-/// with a fixed seed is used instead.
+/// Returns the random number generator of the crate, seeded with a constant.
 #[cfg(all(
     target_arch = "wasm32",
     target_os = "unknown",
@@ -169,7 +153,6 @@ pub(super) fn compute_pairwise_distance_matrix<'a, T, U, F, G>(
     F: Fn(&U, &U) -> T + Sync + Send,
     G: Fn(&usize) -> &'a U + Sync + Send,
 {
-    // Parallelize over rows and compute only the upper triangular entries, excluding the diagonal.
     distances
         .par_chunks_mut(n_samples)
         .enumerate()
@@ -180,7 +163,7 @@ pub(super) fn compute_pairwise_distance_matrix<'a, T, U, F, G>(
             }
         });
 
-    // Symmetrizes the matrix. Effectively filling it.
+    // Symmetrizes the matrix.
     for i in 0..n_samples {
         for j in (i + 1)..n_samples {
             distances[j * n_samples + i] = distances[i * n_samples + j];
@@ -286,8 +269,6 @@ pub(super) fn normalize_p_values<T: Float + Send + Sync + MulAssign + Sum>(
     early_exaggeration: T,
 ) {
     let p_values_sum: T = p_values.par_iter().copied().sum::<T>();
-    // Fold the normalization and the early-exaggeration factor into one reciprocal, so the hot pass
-    // is a single multiply per value rather than a divide and a multiply.
     let scale = early_exaggeration / (p_values_sum + T::epsilon());
     p_values.par_iter_mut().for_each(|p| *p *= scale);
 }
@@ -313,8 +294,7 @@ pub(super) fn symmetrize_sparse_matrix<T>(
 ) where
     T: Float + Add + DivAssign + Send + Sync + MulAssign,
 {
-    // Sort each neighbor row so the lookups below can binary-search. Rows are
-    // independent and columns unique within a row, hence parallel and unstable.
+    // Sorts each row by column index.
     p_columns
         .par_chunks_mut(*n_neighbors)
         .zip(p_values.par_chunks_mut(*n_neighbors))
@@ -328,22 +308,14 @@ pub(super) fn symmetrize_sparse_matrix<T>(
             }
         });
 
-    // Neighbor indices are stored as u32 to halve the index memory at large n; `col` reads one as a
-    // usize wherever it is used to index into a buffer.
     let col = |i: usize| p_columns[i] as usize;
-    // Each entry of row_counts corresponds to the number of elements for each corresponding row of
-    // the symmetric sparse final P matrix.
+    // Number of elements of each row of the symmetric matrix.
     let mut row_counts: Vec<usize> = vec![0; n_samples];
-    // This sparse and symmetric matrix, due to the nature of the joint probability distribution P,
-    // has possibly less entries than the current buffer p_values. In order to construct such a
-    // sparse representation, the number of elements contained in each row is needed.
-    // Recall that each i-th row corresponds to the joint distribution of the i-th sample.
     let p_rows = |i| i * n_neighbors;
 
     for n in 0..n_samples {
         for i in p_rows(n)..p_rows(n + 1) {
             row_counts[n] += 1;
-            // Binary-search whether `n` appears in the neighbor list of `col(i)`.
             let neighbor_row = &p_columns[p_rows(col(i))..p_rows(col(i) + 1)];
             if neighbor_row.binary_search(&(n as u32)).is_err() {
                 row_counts[col(i)] += 1;
@@ -366,7 +338,6 @@ pub(super) fn symmetrize_sparse_matrix<T>(
 
     for _n in 0..n_samples {
         for i in p_rows(_n)..p_rows(_n + 1) {
-            // Binary-search whether `_n` appears in the neighbor list of `col(i)`.
             let neighbor_row = &p_columns[p_rows(col(i))..p_rows(col(i) + 1)];
             let present = neighbor_row.binary_search(&(_n as u32));
 
@@ -453,9 +424,8 @@ pub(super) fn update_solution<T>(
         });
 }
 
-/// Fused adaptive-gain gradient-descent step shared by the Barnes-Hut and FIt-SNE
-/// optimization loops.
-///
+/// Performs a gradient descent step of the approximate fits, with the gradient
+/// `positive_forces - negative_forces * inverse_norm`.
 ///
 /// # Arguments
 ///
@@ -536,7 +506,7 @@ pub(super) fn stop_lying<T: Float + Send + Sync + MulAssign>(
     p_values.par_iter_mut().for_each(|p| *p *= scale);
 }
 
-/// Recenters `y` to zero mean. The per-dimension sums and the subtraction are both parallel passes.
+/// Recenters `y` to zero mean.
 pub(super) fn zero_mean<T, const D: usize>(y: &mut [T], n_samples: usize)
 where
     T: Float + Send + Sync + Copy + AddAssign + DivAssign + SubAssign,
@@ -581,7 +551,7 @@ where
 ///
 /// * `y` - current embedding.
 ///
-/// * `n_samples` - number of samples in the embedding;
+/// * `n_samples` - number of samples in the embedding.
 pub(crate) fn evaluate_error<T, const D: usize>(p_values: &[T], y: &[T], n_samples: usize) -> T
 where
     T: Float + Send + Sync + AddAssign + Add + DivAssign + Sum,
@@ -600,16 +570,12 @@ where
         n_samples,
     );
 
-    // Q's normalizer Z is the sum of the unnormalized Student-t affinities `1 / (1 + d)`.
-    // Fold it straight out of the distance matrix so the full n^2 q_values buffer never
-    // has to be materialized.
     let inverse_q_sum = distances
         .par_iter()
         .map(|d| (T::one() + *d).recip())
         .sum::<T>()
         .recip();
 
-    // Kullback-Leibler divergence, reconstructing each normalized q on the fly.
     p_values
         .par_iter()
         .zip(distances.par_iter())
@@ -650,7 +616,6 @@ where
     T: Float + FloatCore + Send + Sync + Sum + AddAssign + SubAssign + MulAssign + DivAssign,
     barnes_hut_tree::Dim<D>: barnes_hut_tree::Morton<D>,
 {
-    // Get estimate of normalization term.
     let q_sum = {
         let arena = barnes_hut_tree::BarnesHutTree::<
             T,
@@ -661,7 +626,6 @@ where
         let mut q_sums: Vec<T> = vec![T::zero(); n_samples];
 
         q_sums.par_iter_mut().enumerate().for_each(|(index, sum)| {
-            // Local scratch: the repulsive forces are not needed here, only their q_sum.
             let mut negative_forces = [T::zero(); D];
             let mut stack = <barnes_hut_tree::Dim<D> as barnes_hut_tree::Morton<D>>::empty_stack();
             arena.compute_non_edge_forces(
@@ -686,11 +650,7 @@ where
     )
 }
 
-/// Evaluate the t-SNE cost for an interpolation (FIt-SNE) fit.
-///
-/// Mirrors [`evaluate_error_approximately`] but draws the `Q` normalizer `Z` from
-/// the same FFT interpolation the fit used for its repulsive forces, rather than a
-/// Barnes-Hut tree, so the reported divergence matches the optimized objective.
+/// Evaluate t-SNE cost function with the FIt-SNE approximation.
 ///
 /// # Arguments
 ///
@@ -722,7 +682,6 @@ where
         + MulAssign
         + DivAssign,
 {
-    // Reuse the optimizer's estimator for Z; the forces themselves are discarded.
     let q_sum = {
         let mut interpolant = interpolation::Interpolant::<T, D>::new();
         let mut scratch_forces = vec![T::zero(); n_samples * D];
@@ -769,8 +728,8 @@ where
         .enumerate()
         .for_each(|(index, cost)| {
             let sample_a = &y[index * D..(index + 1) * D];
-            for &column in &p_columns[p_rows[index]..p_rows[index + 1]] {
-                let column = column as usize;
+            for entry in p_rows[index]..p_rows[index + 1] {
+                let column = p_columns[entry] as usize;
                 let sample_b = &y[column * D..(column + 1) * D];
 
                 let mut q = sample_a
@@ -780,9 +739,8 @@ where
                     .sum::<T>();
                 q = (T::one() + q).recip() * inverse_q_sum;
 
-                // Kullback-Leibler divergence.
-                *cost += p_values[index]
-                    * ((p_values[index] + T::min_positive_value()) / (q + T::min_positive_value()))
+                *cost += p_values[entry]
+                    * ((p_values[entry] + T::min_positive_value()) / (q + T::min_positive_value()))
                         .ln();
             }
         });
@@ -790,7 +748,7 @@ where
     partials.par_iter().map(|partial| *partial).sum::<T>()
 }
 
-/// The four adaptive-gain constants converted to `T`, computed once per update pass.
+/// Returns the constants of the adaptive gain update converted to `T`.
 #[inline]
 fn gain_constants<T: Float>() -> (T, T, T, T) {
     (
@@ -801,9 +759,8 @@ fn gain_constants<T: Float>() -> (T, T, T, T) {
     )
 }
 
-/// Accumulates the edge (attractive) forces on point `index` from its sparse P matrix neighbors
-/// into `positive_forces_row`. A free function over the embedding and the P arrays: the attractive
-/// pass reads point coordinates directly and never touches the tree.
+/// Accumulates the attractive forces on point `index` from its neighbors in the sparse P matrix
+/// into `positive_forces_row`.
 pub(crate) fn compute_edge_forces<T, const D: usize>(
     index: usize,
     y: &[T],
